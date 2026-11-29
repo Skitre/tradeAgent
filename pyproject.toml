@@ -1,0 +1,45 @@
+[project]
+name = "wiibpy"
+version = "0.1.0"
+description = "WhatIfIBought (wtfibought) Python/FastAPI monorepo port"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "wiib-common",
+    "wiib-feed",
+    "wiib-sim",
+    "wiib-quant",
+    "wiib-agent",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.9",
+]
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+wiib-common = { workspace = true }
+wiib-feed = { workspace = true }
+wiib-sim = { workspace = true }
+wiib-quant = { workspace = true }
+wiib-agent = { workspace = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["packages"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "SIM"]
+ignore = ["E501", "B008", "SIM105", "SIM108", "SIM300"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["wiib_common", "wiib_feed", "wiib_sim", "wiib_quant", "wiib_agent"]

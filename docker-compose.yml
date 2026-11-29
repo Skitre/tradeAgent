@@ -1,0 +1,179 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: wiib-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PG_DB:-wiib}
+      POSTGRES_USER: ${PG_USER:-wiib}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-wiib}
+      TZ: ${TZ:-Asia/Singapore}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - wiib-pg-data:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./sql/bstock.sql:/docker-entrypoint-initdb.d/02-bstock.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-wiib} -d ${PG_DB:-wiib}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: wiib-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - wiib-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  wiib-feed:
+    image: python:3.13-slim
+    container_name: wiib-feed
+    restart: unless-stopped
+    working_dir: /app
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PG_HOST: postgres
+      PG_DB: ${PG_DB:-wiib}
+      PG_USER: ${PG_USER:-wiib}
+      PG_PASSWORD: ${PG_PASSWORD:-wiib}
+      REDIS_HOST: redis
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-wiib-local-internal-token}
+      UV_PROJECT_ENVIRONMENT: /opt/venv
+      TZ: ${TZ:-Asia/Singapore}
+    ports:
+      - "127.0.0.1:${FEED_PORT:-8081}:8081"
+    volumes:
+      - .:/app
+    command: ["sh", "-c", "pip install -q uv && uv sync --frozen && uv run uvicorn wiib_feed.app:app --host 0.0.0.0 --port 8081 --workers 1"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  wiib-sim:
+    image: python:3.13-slim
+    container_name: wiib-sim
+    restart: unless-stopped
+    working_dir: /app
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PG_HOST: postgres
+      PG_DB: ${PG_DB:-wiib}
+      PG_USER: ${PG_USER:-wiib}
+      PG_PASSWORD: ${PG_PASSWORD:-wiib}
+      REDIS_HOST: redis
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-wiib-local-internal-token}
+      FEED_INTERNAL_BASE_URL: http://wiib-feed:8081
+      UV_PROJECT_ENVIRONMENT: /opt/venv
+      TZ: ${TZ:-Asia/Singapore}
+    ports:
+      - "127.0.0.1:${SIM_PORT:-8080}:8080"
+    volumes:
+      - .:/app
+    command: ["sh", "-c", "pip install -q uv && uv sync --frozen && uv run uvicorn wiib_sim.app:app --host 0.0.0.0 --port 8080 --workers 1"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      wiib-feed:
+        condition: service_started
+
+  wiib-agent:
+    image: python:3.13-slim
+    container_name: wiib-agent
+    restart: unless-stopped
+    working_dir: /app
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PG_HOST: postgres
+      PG_DB: ${PG_DB:-wiib}
+      PG_USER: ${PG_USER:-wiib}
+      PG_PASSWORD: ${PG_PASSWORD:-wiib}
+      REDIS_HOST: redis
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-wiib-local-internal-token}
+      SIM_INTERNAL_BASE_URL: http://wiib-sim:8080
+      WIIB_TRADER_SSRF_BLOCK_PRIVATE: ${WIIB_TRADER_SSRF_BLOCK_PRIVATE:-false}
+      UV_PROJECT_ENVIRONMENT: /opt/venv
+      TZ: ${TZ:-Asia/Singapore}
+    ports:
+      - "127.0.0.1:${AGENT_PORT:-8082}:8082"
+    volumes:
+      - .:/app
+    command: ["sh", "-c", "pip install -q uv && uv sync --frozen && uv run uvicorn wiib_agent.app:app --host 0.0.0.0 --port 8082 --workers 1"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      wiib-sim:
+        condition: service_started
+
+  wiib-alpha:
+    build:
+      context: ./wiib-alpha
+      dockerfile: Dockerfile
+    container_name: wiib-alpha
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PG_HOST: postgres
+      PG_DB: ${PG_DB:-wiib}
+      PG_USER: ${PG_USER:-wiib}
+      PG_PASSWORD: ${PG_PASSWORD:-wiib}
+      SIM_BASE_URL: http://wiib-sim:8080
+      ALPHA_DATA_DIR: /data
+      ALPHA_DB_PATH: /data/alpha.sqlite
+      TZ: ${TZ:-Asia/Singapore}
+    ports:
+      - "127.0.0.1:8084:8084"
+    volumes:
+      - wiib-alpha-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      wiib-sim:
+        condition: service_started
+
+  wiib-web:
+    image: node:22-alpine
+    container_name: wiib-web
+    restart: unless-stopped
+    working_dir: /app/wiib-web
+    environment:
+      VITE_SIM_TARGET: http://wiib-sim:8080
+      VITE_AGENT_TARGET: http://wiib-agent:8082
+      VITE_ALPHA_TARGET: http://wiib-alpha:8084
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    volumes:
+      - ./wiib-web:/app/wiib-web
+    command: ["sh", "-c", "npm install && npm run dev -- --host 0.0.0.0 --port 3000"]
+    depends_on:
+      - wiib-sim
+      - wiib-agent
+      - wiib-alpha
+
+volumes:
+  wiib-pg-data:
+  wiib-redis-data:
+  wiib-alpha-data:

@@ -1,0 +1,35 @@
+# Quant-side wording: backtest entry validation, strategy position actions, manual testnet orders.
+# The testnet section is admin-only, but still follows the interface language - admins switch to English too.
+quant:
+  backtest:
+    symbolUnsupported: Only BTCUSDT and ETHUSDT are supported
+    rangeInvalid: Invalid time range
+    rangeTooLong: The time range is too long - 3 years at most
+    rangeTooManyBars: Invalid time range (at most 20000 5m candles)
+    balanceInvalid: Invalid starting balance
+    leverageRange: Leverage must be between 1 and 100
+    unknownStrategy: "Unknown strategy: {{id}}"
+    fiboSymbolUnsupported: fibo v1 supports only BTCUSDT and ETHUSDT
+    daysLeverageInvalid: days and leverage must be positive
+    noRecentKline: "Local kline_history has no recent 5m candle: {{symbol}}"
+    fiboFailed: "The fibo backtest failed: {{reason}}"
+    userTaskActive: You already have a backtest queued or running - wait for it to finish
+    queueFull: The backtest queue is full, try again later
+    taskNotFound: No such backtest task (it may have been lost on a restart) - submit it again
+    notFinished: The backtest has not finished yet
+    runFailed: "The backtest failed to run: {{reason}}"
+    noKlineInRange: "Local kline_history has no 5m candles for that range: {{symbol}}"
+    klineGap: "Local 5m candles are not contiguous and need backfilling first: {{symbol}} {{gap}}"
+
+  strategy:
+    positionIdRequired: positionId is required
+    positionNotFound: No such position, or it is already closed
+    closeFailed: "Closing the position failed: {{reason}}"
+
+  # Admin: manual orders on the Binance testnet (interface self-check)
+  testnet:
+    adminOnly: Administrators only
+    fieldsRequired: symbol, side and type are required
+    quantityPositive: quantity must be > 0
+    limitNeedsPrice: A LIMIT order needs a price
+    noPosition: "No open position: {{symbol}}"

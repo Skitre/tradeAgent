@@ -1,0 +1,35 @@
+# quant 侧界面文案：回测入口校验、策略仓位操作、测试网手工下单。
+# testnet 段只有管理员看得见，但一样跟界面语言——管理员也会切英文。
+quant:
+  backtest:
+    symbolUnsupported: 仅支持 BTCUSDT/ETHUSDT
+    rangeInvalid: 时间范围无效
+    rangeTooLong: 时间范围过长，最多 3 年
+    rangeTooManyBars: 时间范围无效（上限 2 万根 5m）
+    balanceInvalid: 初始资金无效
+    leverageRange: 杠杆需在 1~100
+    unknownStrategy: "未知策略: {{id}}"
+    fiboSymbolUnsupported: fibo v1 仅支持 BTCUSDT/ETHUSDT
+    daysLeverageInvalid: days/leverage 必须为正数
+    noRecentKline: "本地 kline_history 没有最新 5m K线: {{symbol}}"
+    fiboFailed: "fibo 回测失败: {{reason}}"
+    userTaskActive: 你已有一个回测在排队/进行中，等它完成再提交
+    queueFull: 回测排队已满，稍后再试
+    taskNotFound: 回测任务不存在（可能因服务重启丢失），请重新提交
+    notFinished: 回测尚未完成
+    runFailed: "回测执行异常: {{reason}}"
+    noKlineInRange: "本地 kline_history 没有该区间的 5m K线: {{symbol}}"
+    klineGap: "本地 5m K线不连续，需先回填: {{symbol}} {{gap}}"
+
+  strategy:
+    positionIdRequired: positionId 不能为空
+    positionNotFound: 仓位不存在或已平仓
+    closeFailed: "平仓失败：{{reason}}"
+
+  # 管理员：币安测试网手工下单（接口自检）
+  testnet:
+    adminOnly: 仅管理员可操作
+    fieldsRequired: symbol/side/type 必填
+    quantityPositive: quantity 必须 > 0
+    limitNeedsPrice: LIMIT 必须传 price
+    noPosition: "当前无持仓: {{symbol}}"

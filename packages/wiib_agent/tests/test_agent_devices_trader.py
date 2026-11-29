@@ -1,0 +1,776 @@
+"""Tests for Autonomous AI Trader: TraderSpec, WakeWindow, TraderService, Sentinels, WakeFlows, Runner, LiveHub."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Sequence
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from wiib_agent.devices.protocols import (
+    SGT,
+    EndpointConfig,
+    KlineBarData,
+    LlmMessage,
+    LlmResponse,
+    LlmStreamChunk,
+    ToolCallItem,
+    ToolDef,
+    UsageSnapshot,
+)
+from wiib_agent.trader.live_hub import TraderLiveHub, WakeTrace
+from wiib_agent.trader.models import (
+    ACTION_CANCEL_ORDER,
+    ACTION_CLOSE,
+    ACTION_MOVE_STOP,
+    DECISION_STATUS_ERROR,
+    DECISION_STATUS_OK,
+    DECISION_STATUS_SKIPPED,
+    KIND_ALERT,
+    KIND_DRAWDOWN,
+    KIND_EVENT,
+    KIND_PRESET,
+    KIND_TRADE,
+    KIND_WATCH,
+    MAX_NOTE_CHARS,
+    MAX_NOTE_ROUNDS,
+    MAX_ROUNDS_KEPT,
+    STATUS_LIQUIDATED,
+    STATUS_PAUSED,
+    STATUS_RUNNING,
+    WATCH_AT_TIME,
+    WATCH_CLOSE_ABOVE,
+    WATCH_STATUS_FIRED,
+    WATCH_TOUCH_ABOVE,
+    WATCH_TOUCH_BELOW,
+    AiTraderPlanRecord,
+    AiTraderRecord,
+    AiTraderWatchRecord,
+    TraderSpec,
+    TraderUpsertRequest,
+    WakeIntervals,
+    WakeWindow,
+)
+from wiib_agent.trader.runner import (
+    SingleStageFlow,
+    SingleSymbolFlow,
+    ThreeStageSearchFlow,
+    TraderWakeupRunner,
+    TwoStageFlow,
+    WakeBrief,
+    WakeFlows,
+    WakeRound,
+    WakeScope,
+)
+from wiib_agent.trader.sentinels import (
+    EquityDropSentinel,
+    PresetExecutor,
+    TradeEventListener,
+    UnreportedEventsStore,
+    VolatilitySentinel,
+    WatchSentinel,
+)
+from wiib_agent.trader.service import TraderActionService, TraderService
+from wiib_agent.trader.store import InMemoryTraderRepository
+from wiib_common.enums import AgentLang
+from wiib_common.schemas import TradeEvent
+
+
+class FakeSimClient:
+    def __init__(self) -> None:
+        self.accounts: dict[str, int] = {}
+        self.deleted_accounts: list[str] = []
+        self.equities: dict[int, Decimal] = {}
+        self.positions: dict[int, list[dict[str, Any]]] = {}
+        self.closed_positions: dict[int, list[dict[str, Any]]] = {}
+        self.pending_orders: dict[int, list[dict[str, Any]]] = {}
+        self.stop_losses_set: list[tuple[int, int, list[dict[str, Any]]]] = []
+        self.closed_requests: list[tuple[int, dict[str, Any]]] = []
+        self.cancelled_orders: list[tuple[int, int]] = []
+        self._seq = 100
+
+    async def ensure_account(self, username: str, initial_balance: Decimal) -> int:
+        if username not in self.accounts:
+            self._seq += 1
+            self.accounts[username] = self._seq
+            self.equities[self._seq] = initial_balance
+        return self.accounts[username]
+
+    async def delete_account(self, username: str) -> None:
+        self.deleted_accounts.append(username)
+        self.accounts.pop(username, None)
+
+    async def get_equity(self, sim_user_id: int) -> Decimal:
+        return self.equities.get(sim_user_id, Decimal("10000"))
+
+    async def get_all_positions(self, sim_user_id: int) -> list[dict[str, Any]]:
+        return list(self.positions.get(sim_user_id, []))
+
+    async def get_closed_positions(self, sim_user_id: int, limit: int = 200) -> list[dict[str, Any]]:
+        return list(self.closed_positions.get(sim_user_id, []))[:limit]
+
+    async def get_pending_orders(self, sim_user_id: int, symbol: str | None = None) -> list[dict[str, Any]]:
+        orders = list(self.pending_orders.get(sim_user_id, []))
+        if symbol is not None:
+            orders = [o for o in orders if str(o.get("symbol", "")).upper() == symbol.upper()]
+        return orders
+
+    async def get_group_orders(self, sim_user_id: int, order_group: str) -> list[dict[str, Any]]:
+        return []
+
+    async def close_position(self, sim_user_id: int, request: dict[str, Any]) -> dict[str, Any]:
+        self.closed_requests.append((sim_user_id, request))
+        return {"filledPrice": 60500.0, "status": "FILLED"}
+
+    async def cancel_order(self, sim_user_id: int, order_id: int) -> dict[str, Any]:
+        self.cancelled_orders.append((sim_user_id, order_id))
+        self.pending_orders[sim_user_id] = [
+            o for o in self.pending_orders.get(sim_user_id, []) if int(o.get("orderId", -1)) != order_id
+        ]
+        return {"orderId": order_id, "status": "CANCELLED"}
+
+    async def set_stop_loss(self, sim_user_id: int, position_id: int, stop_losses: list[dict[str, Any]]) -> None:
+        self.stop_losses_set.append((sim_user_id, position_id, stop_losses))
+
+    async def get_ledger(self, sim_user_id: int, before_id: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        return []
+
+    async def get_position_history(self, sim_user_id: int, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
+        return {"records": [], "total": 0, "size": page_size, "current": page_num, "pages": 0}
+
+    async def fetch_behavior_section(self, user_id: int, endpoint: str) -> str:
+        return "{}"
+
+
+class FakeLlmClient:
+    def __init__(
+        self,
+        responses: list[LlmResponse | Exception],
+        tools: Sequence[ToolDef] = (),
+        *,
+        fingerprint: str = "fp-1",
+    ) -> None:
+        self._responses = list(responses)
+        self._tools = list(tools)
+        self._fp = fingerprint
+        self.calls_made = 0
+
+    @property
+    def fingerprint(self) -> str:
+        return self._fp
+
+    @property
+    def context_window(self) -> int:
+        return 256_000
+
+    @property
+    def model_label(self) -> str:
+        return "Fake · gpt-test"
+
+    @property
+    def tools(self) -> Sequence[ToolDef]:
+        return self._tools
+
+    async def call(
+        self,
+        messages: Sequence[LlmMessage],
+        *,
+        no_cache: bool = False,
+        cancel_event: asyncio.Event | None = None,
+    ) -> LlmResponse:
+        self.calls_made += 1
+        item = self._responses.pop(0) if self._responses else LlmResponse(text="OK [BTCUSDT] Hold")
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def stream(
+        self,
+        messages: Sequence[LlmMessage],
+        *,
+        no_cache: bool = False,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[LlmStreamChunk]:
+        resp = await self.call(messages, no_cache=no_cache, cancel_event=cancel_event)
+        if resp.text:
+            yield LlmStreamChunk(text=resp.text)
+        yield LlmStreamChunk(
+            tool_calls=resp.tool_calls,
+            usage=resp.usage or UsageSnapshot(model_calls=1, prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            done=True,
+        )
+
+
+class FakeLlmFactory:
+    def __init__(self, endpoint: EndpointConfig | None = None, client_responses: list[LlmResponse | Exception] | None = None) -> None:
+        self.endpoint = endpoint or EndpointConfig(
+            id=1, user_id=10, name="Primary", api_protocol="responses", model="gpt-5", web_search=True, is_default=True
+        )
+        self.client_responses = client_responses if client_responses is not None else [LlmResponse(text="[BTCUSDT] HOLD")]
+        self.conn_error: str | None = None
+
+    async def resolve_endpoint(
+        self, user_id: int, *, endpoint_id: int | None = None, purpose: str | None = None
+    ) -> EndpointConfig | None:
+        return self.endpoint
+
+    async def build_client(
+        self,
+        user_id: int,
+        *,
+        endpoint: EndpointConfig,
+        system_prompt: str,
+        tools: Sequence[ToolDef] = (),
+        web_search: bool = False,
+    ) -> FakeLlmClient:
+        return FakeLlmClient(list(self.client_responses), tools=tools)
+
+    async def test_connection(self, endpoint: EndpointConfig) -> str | None:
+        return self.conn_error
+
+
+# ==================== 1. WakeWindow & TraderSpec & TraderService Tests ====================
+
+
+def test_wake_window_parsing_and_midnight_crossing() -> None:
+    w = WakeWindow.parse("21:00-08:30")
+    assert w is not None
+    assert w.text() == "21:00-08:30"
+
+    def sgt_ms(h: int, m: int) -> int:
+        return int(datetime(2026, 11, 27, h, m, tzinfo=SGT).timestamp() * 1000)
+
+    assert w.contains(sgt_ms(21, 0)) is True
+    assert w.contains(sgt_ms(23, 55)) is True
+    assert w.contains(sgt_ms(0, 0)) is True
+    assert w.contains(sgt_ms(8, 30)) is True
+    assert w.contains(sgt_ms(8, 35)) is False
+    assert w.contains(sgt_ms(14, 0)) is False
+    assert w.contains(sgt_ms(20, 55)) is False
+
+    # 1h last boundary inside 21:00-08:30 is 08:00 (09:00 is outside)
+    assert w.is_last_boundary(sgt_ms(8, 0), WakeIntervals.MS["1h"]) is True
+    assert w.is_last_boundary(sgt_ms(7, 0), WakeIntervals.MS["1h"]) is False
+
+    # Same-day window
+    day_w = WakeWindow.parse("09:00-17:00")
+    assert day_w is not None
+    assert day_w.contains(sgt_ms(9, 0)) is True
+    assert day_w.contains(sgt_ms(17, 0)) is True
+    assert day_w.contains(sgt_ms(17, 5)) is False
+
+    # Validation errors
+    with pytest.raises(ValueError, match="minuteStep"):
+        WakeWindow.parse("09:03-17:00")
+    with pytest.raises(ValueError, match="sameEnds"):
+        WakeWindow.parse("09:00-09:00")
+    with pytest.raises(ValueError, match="badTime"):
+        WakeWindow.parse("24:00-08:00")
+    with pytest.raises(ValueError, match="format"):
+        WakeWindow.parse("invalid")
+
+
+@pytest.mark.asyncio
+async def test_trader_service_crud_guardrails_rounds_and_owner_note() -> None:
+    repo = InMemoryTraderRepository()
+    sim = FakeSimClient()
+    llm_factory = FakeLlmFactory()
+    svc = TraderService(repo, sim, llm_factory)
+    actions = TraderActionService(svc, repo)
+
+    # Guardrail rejections
+    bad_lev = TraderUpsertRequest(
+        name="T1", symbols="BTCUSDT", interval_code="1h",
+        spec=TraderSpec(leverage_min=20, leverage_max=10),
+    )
+    assert svc.validate_upsert(bad_lev) is not None
+
+    bad_hedge = TraderUpsertRequest(
+        name="T1", symbols="BTCUSDT", interval_code="1h",
+        spec=TraderSpec(allow_multi_position=False, allow_hedge=True),
+    )
+    assert svc.validate_upsert(bad_hedge) is not None
+
+    bad_syms = TraderUpsertRequest(name="T1", symbols="BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT", interval_code="1h")
+    assert svc.validate_upsert(bad_syms) is not None
+
+    bad_interval = TraderUpsertRequest(name="T1", symbols="BTCUSDT", interval_code="15m")
+    assert svc.validate_upsert(bad_interval) is not None
+
+    bad_prompt = TraderUpsertRequest(name="T1", symbols="BTCUSDT", interval_code="1h", custom_prompt="x" * 4001)
+    assert svc.validate_upsert(bad_prompt) is not None
+
+    # Window that never hits a 4h boundary (UTC 4h boundaries in SGT are 00, 04, 08, 12, 16, 20)
+    bad_win = TraderUpsertRequest(name="T1", symbols="BTCUSDT", interval_code="4h", wake_window="21:00-23:00")
+    assert svc.validate_upsert(bad_win) is not None
+
+    # Create up to 3 traders/user
+    ids: list[int] = []
+    for i in range(1, 4):
+        tid, err = await svc.create(
+            10,
+            TraderUpsertRequest(
+                name=f"Alpha-{i}",
+                symbols="BTCUSDT,ETHUSDT",
+                interval_code="1h",
+                wake_window="21:00-08:30",
+                web_search_enabled=True,
+            ),
+        )
+        assert err is None and tid is not None
+        ids.append(tid)
+        assert f"ai_trader_t{tid}_r1" in sim.accounts
+
+    # 4th trader rejected (max 3/user)
+    tid4, err4 = await svc.create(10, TraderUpsertRequest(name="Alpha-4", symbols="BTCUSDT", interval_code="1h"))
+    assert tid4 is None and err4 is not None
+
+    # Owner note clamping (500 chars, 24 rounds) + decrement
+    res = await actions.save_note(10, ids[0], "A" * 600, 99)
+    assert res.ok is True
+    t = await repo.get_trader(ids[0])
+    assert t is not None and t.owner_note is not None
+    assert len(t.owner_note) == MAX_NOTE_CHARS
+    assert t.owner_note_rounds == MAX_NOTE_ROUNDS
+
+    # Decrement note down to 0 clears both note and rounds
+    await actions.save_note(10, ids[0], "Stay cautious", 2)
+    assert await repo.decrement_owner_note(ids[0], "Stay cautious") is True
+    t = await repo.get_trader(ids[0])
+    assert t is not None and t.owner_note == "Stay cautious" and t.owner_note_rounds == 1
+    assert await repo.decrement_owner_note(ids[0], "Stay cautious") is True
+    t = await repo.get_trader(ids[0])
+    assert t is not None and t.owner_note is None and t.owner_note_rounds == 0
+
+    # Round reset up to MAX_ROUNDS_KEPT + 1 prunes round 1 sim account
+    for _ in range(MAX_ROUNDS_KEPT):
+        err = await svc.reset(10, ids[0], carry_notes=True)
+        assert err is None
+    assert f"ai_trader_t{ids[0]}_r1" in sim.deleted_accounts
+    assert f"ai_trader_t{ids[0]}_r{MAX_ROUNDS_KEPT + 1}" in sim.accounts
+
+
+# ==================== 2. VolatilitySentinel (all 8 base thresholds + 0.8x rearm) ====================
+
+
+@pytest.mark.asyncio
+async def test_volatility_sentinel_all_8_thresholds_and_rearm() -> None:
+    expected = {
+        "BTCUSDT": Decimal("0.6"),
+        "BNBUSDT": Decimal("0.6"),
+        "ETHUSDT": Decimal("0.7"),
+        "SOLUSDT": Decimal("0.9"),
+        "DOGEUSDT": Decimal("0.9"),
+        "XRPUSDT": Decimal("0.9"),
+        "HYPEUSDT": Decimal("1.2"),
+        "ZECUSDT": Decimal("1.6"),
+    }
+    assert VolatilitySentinel.BASE_THRESHOLD_PCT == expected
+
+    repo = InMemoryTraderRepository()
+    sim = FakeSimClient()
+    events: list[tuple[int, Any]] = []
+    sentinel = VolatilitySentinel(repo, sim, on_trigger=lambda tid, trig: events.append((tid, trig)))
+
+    # Verify each of the 8 symbols triggers at exact base threshold * alertThresholdMult
+    for idx, (sym, base) in enumerate(expected.items(), start=1):
+        sim_uid = 500 + idx
+        trader = AiTraderRecord(
+            user_id=1,
+            name=f"Vol-{sym}",
+            status=STATUS_RUNNING,
+            symbols=sym,
+            sim_user_id=sim_uid,
+            alert_enabled=True,
+            alert_threshold_mult=Decimal("1.5"),
+        )
+        await repo.insert_trader(trader)
+        sim.positions[sim_uid] = [{"id": idx, "symbol": sym, "side": "LONG"}]
+
+        t0 = 1_700_000_000_000
+        await sentinel.on_price_tick(sym, Decimal("100"), at_ms=t0)
+        # Just below effective threshold (base * 1.5) -> no trigger
+        below_px = Decimal("100") * (Decimal("1") + (base * Decimal("1.4")) / Decimal("100"))
+        assert await sentinel.on_price_tick(sym, below_px, at_ms=t0 + 2_000) == []
+        # At effective threshold -> fires once
+        hit_px = Decimal("100") * (Decimal("1") + (base * Decimal("1.5")) / Decimal("100"))
+        fired = await sentinel.on_price_tick(sym, hit_px, at_ms=t0 + 4_000)
+        assert len(fired) == 1 and fired[0].kind == KIND_ALERT and fired[0].symbol == sym
+        # Still above threshold in same incident -> does NOT refire
+        assert await sentinel.on_price_tick(sym, hit_px + Decimal("0.5"), at_ms=t0 + 6_000) == []
+
+    # Verify 0.8x rearm on BTCUSDT after 5m window rolls over
+    btc_t0 = 1_700_000_400_000  # > 5m after earlier ticks
+    await sentinel.on_price_tick("BTCUSDT", Decimal("100"), at_ms=btc_t0)
+    # Move only 0.4% (< 0.8 * 0.6% = 0.48%) -> incident rearmed
+    await sentinel.on_price_tick("BTCUSDT", Decimal("100.4"), at_ms=btc_t0 + 2_000)
+    # Now jump +1.0% (>= 0.6% * 1.5 = 0.9%) -> fires again!
+    refired = await sentinel.on_price_tick("BTCUSDT", Decimal("101.0"), at_ms=btc_t0 + 4_000)
+    assert len(refired) == 1
+
+
+# ==================== 3. WatchSentinel + PresetExecutor + TradeEventListener + EquityDropSentinel ====================
+
+
+@pytest.mark.asyncio
+async def test_watch_sentinel_and_preset_executor() -> None:
+    repo = InMemoryTraderRepository()
+    sim = FakeSimClient()
+    woken: list[tuple[int, Any]] = []
+
+    trader = AiTraderRecord(user_id=1, name="WatchBot", status=STATUS_RUNNING, symbols="BTCUSDT", sim_user_id=201)
+    tid = await repo.insert_trader(trader)
+    sim.positions[201] = [{"id": 77, "symbol": "BTCUSDT", "side": "LONG", "quantity": 1.0, "markPrice": 62000.0, "stopLossPrice": 59000.0}]
+    await repo.insert_plan(
+        AiTraderPlanRecord(trader_id=tid, round_no=1, symbol="BTCUSDT", side="LONG", invalidation_condition="break 59k", position_id=77)
+    )
+
+    preset = PresetExecutor(repo, sim)
+    sentinel = WatchSentinel(repo, preset, on_trigger=lambda t_id, tr: woken.append((t_id, tr)))
+
+    # 1. TOUCH_ABOVE with MOVE_STOP preset -> executes without LLM, records PRESET decision, does NOT wake
+    w1 = AiTraderWatchRecord(
+        trader_id=tid, round_no=1, symbol="BTCUSDT", for_symbol="BTCUSDT",
+        kind=WATCH_TOUCH_ABOVE, level=Decimal("62000"), note="Move SL to breakeven",
+        action_json=json.dumps({"type": ACTION_MOVE_STOP, "positionId": 77, "stopLossPrice": 60500}),
+    )
+    await repo.insert_watch(w1)
+
+    # 2. TOUCH_BELOW plain watch -> fires and wakes LLM
+    w2 = AiTraderWatchRecord(
+        trader_id=tid, round_no=1, symbol="BTCUSDT", for_symbol="BTCUSDT",
+        kind=WATCH_TOUCH_BELOW, level=Decimal("59500"), note="Check breakdown",
+    )
+    await repo.insert_watch(w2)
+
+    # 3. AT_TIME with CLOSE preset -> executes close, writes PRESET decision, AND wakes LLM
+    w3 = AiTraderWatchRecord(
+        trader_id=tid, round_no=1, symbol="BTCUSDT", for_symbol="BTCUSDT",
+        kind=WATCH_AT_TIME, at_time=2_000_000_000_000, note="Timed exit",
+        action_json=json.dumps({"type": ACTION_CLOSE, "positionId": 77, "closePercent": 50}),
+    )
+    await repo.insert_watch(w3)
+
+    # 4. CLOSE_ABOVE with CANCEL_ORDER preset
+    sim.pending_orders[201] = [{"orderId": 888, "symbol": "BTCUSDT", "side": "OPEN_LONG"}]
+    w4 = AiTraderWatchRecord(
+        trader_id=tid, round_no=1, symbol="BTCUSDT", for_symbol="BTCUSDT",
+        kind=WATCH_CLOSE_ABOVE, level=Decimal("63000"), period="1h", note="Cancel chasing limit",
+        action_json=json.dumps({"type": ACTION_CANCEL_ORDER, "orderId": 888, "symbol": "BTCUSDT", "side": "LONG"}),
+    )
+    await repo.insert_watch(w4)
+    await sentinel.reload()
+
+    # Hit w1 (MOVE_STOP)
+    await sentinel.on_price_tick("BTCUSDT", Decimal("62100"), at_ms=1_900_000_000_000)
+    assert len(sim.stop_losses_set) == 1
+    assert len(woken) == 0  # successful MOVE_STOP does NOT wake LLM
+    w1_db = await repo.get_watch(w1.id)
+    assert w1_db is not None and w1_db.status == WATCH_STATUS_FIRED and w1_db.action_ok is True
+
+    # Hit w2 (plain TOUCH_BELOW) -> wakes LLM
+    await sentinel.on_price_tick("BTCUSDT", Decimal("59400"), at_ms=1_900_000_005_000)
+    assert len(woken) == 1 and woken[0][1].kind == KIND_WATCH
+
+    # Hit w3 (AT_TIME CLOSE) -> closes 50% and wakes LLM
+    await sentinel.on_price_tick("BTCUSDT", Decimal("60000"), at_ms=2_000_000_001_000)
+    assert len(sim.closed_requests) == 1
+    assert len(woken) == 2
+
+    # Hit w4 (CLOSE_ABOVE 1h boundary) -> cancels order without waking
+    boundary = 3_600_000 * 500_000
+    bar = KlineBarData("BTCUSDT", "5m", boundary - 300_000, boundary - 1, Decimal("62500"), Decimal("63500"), Decimal("62400"), Decimal("63100"))
+    close_hits = await sentinel.close_hits("BTCUSDT", boundary - 1, bar)
+    assert close_hits == []
+    assert sim.cancelled_orders == [(201, 888)]
+
+    # Verify PRESET decision rows written
+    preset_rows = [d for d in repo.decisions.values() if d.kind == KIND_PRESET]
+    assert len(preset_rows) == 3
+
+
+@pytest.mark.asyncio
+async def test_trade_event_listener_and_equity_drop_sentinel() -> None:
+    repo = InMemoryTraderRepository()
+    sim = FakeSimClient()
+    unreported = UnreportedEventsStore(repo)
+    woken: list[tuple[int, Any]] = []
+
+    trader = AiTraderRecord(
+        user_id=1, name="EventBot", status=STATUS_RUNNING, symbols="BTCUSDT",
+        sim_user_id=301, equity_drop_pct=Decimal("5.0"), equity_peak=Decimal("10000"),
+    )
+    tid = await repo.insert_trader(trader)
+    sim.positions[301] = [{"id": 55, "symbol": "BTCUSDT", "side": "LONG"}]
+    now = 1_700_000_600_000
+
+    listener = TradeEventListener(
+        repo, sim, unreported, on_trigger=lambda t_id, tr: woken.append((t_id, tr)), clock_ms=lambda: now
+    )
+
+    # TAKE_PROFIT never wakes, appends partial TP to unreported_events
+    tp_ev = TradeEvent(
+        type=TradeEvent.TAKE_PROFIT, user_id=301, position_id=55, symbol="BTCUSDT",
+        side="LONG", quantity=Decimal("0.2"), price=Decimal("65000"), at=now - 10_000,
+    )
+    assert await listener.on_event(tp_ev) == []
+    assert len(await unreported.read(tid)) == 1
+
+    # Stale STOP_LOSS (>5m old) ignored
+    stale_sl = TradeEvent(
+        type=TradeEvent.STOP_LOSS, user_id=301, position_id=55, symbol="BTCUSDT",
+        side="LONG", quantity=Decimal("0.8"), price=Decimal("58000"), at=now - 400_000,
+    )
+    assert await listener.on_event(stale_sl) == []
+
+    # Fresh STOP_LOSS wakes
+    fresh_sl = TradeEvent(
+        type=TradeEvent.STOP_LOSS, user_id=301, position_id=55, symbol="BTCUSDT",
+        side="LONG", quantity=Decimal("0.8"), price=Decimal("58000"), at=now - 5_000,
+    )
+    fired = await listener.on_event(fresh_sl)
+    assert len(fired) == 1 and fired[0].kind == KIND_EVENT
+
+    # EquityDropSentinel: 6% drop triggers DRAWDOWN and resets peak to new equity
+    sim.equities[301] = Decimal("9400")
+    eq_sentinel = EquityDropSentinel(repo, sim, on_trigger=lambda t_id, tr: woken.append((t_id, tr)), clock_ms=lambda: now)
+    dd_hits = await eq_sentinel.check_all(now)
+    assert len(dd_hits) == 1 and dd_hits[0].kind == KIND_DRAWDOWN and dd_hits[0].drop_pct == Decimal("6.00")
+    t_after = await repo.get_trader(tid)
+    assert t_after is not None and t_after.equity_peak == Decimal("9400")
+
+
+# ==================== 4. WakeFlows, TraderWakeupRunner & TraderLiveHub Tests ====================
+
+
+@pytest.mark.asyncio
+async def test_wake_flows_runner_bustout_auth_pause_and_live_hub_demux() -> None:
+    repo = InMemoryTraderRepository()
+    sim = FakeSimClient()
+    hub = TraderLiveHub()
+
+    # WakeFlows selection & opening_allowed guard
+    flows = WakeFlows()
+    t_sample = AiTraderRecord(id=1, user_id=10, name="Bot", symbols="BTCUSDT,ETHUSDT", interval_code="1h")
+    f1 = flows.choose(WakeBrief(t_sample, WakeScope.book(t_sample), AgentLang.EN, 1_700_000_000_000), web_search=False)
+    assert isinstance(f1, SingleStageFlow)
+    f2 = flows.choose(
+        WakeBrief(t_sample, WakeScope.book(t_sample), AgentLang.EN, 1_700_000_000_000, has_commitments=True),
+        web_search=False,
+    )
+    assert isinstance(f2, TwoStageFlow)
+    assert f2.opening_allowed("BTCUSDT") is False
+    assert f2.next_stage(budget_exhausted=False, account_snapshot=lambda: "") is not None
+    assert f2.opening_allowed("BTCUSDT") is True
+
+    f3 = flows.choose(WakeBrief(t_sample, WakeScope.book(t_sample), AgentLang.EN, 1_700_000_000_000), web_search=True)
+    assert isinstance(f3, ThreeStageSearchFlow)
+    assert f3.opening_allowed("BTCUSDT") is False
+    assert f3.next_stage(budget_exhausted=False, account_snapshot=lambda: "") is not None  # SEARCH
+    assert f3.opening_allowed("BTCUSDT") is False
+    assert f3.next_stage(budget_exhausted=False, account_snapshot=lambda: "eq=10000") is not None  # DECISION
+    assert f3.opening_allowed("BTCUSDT") is True
+
+    fs = flows.choose(
+        WakeBrief(t_sample, WakeScope.of(t_sample, "BTCUSDT"), AgentLang.EN, 1_700_000_000_000),
+        web_search=False,
+    )
+    assert isinstance(fs, SingleSymbolFlow)
+
+    # TraderLiveHub multi-run demux + mid-run replay + WakeTrace 2000-char clip (full web_search)
+    run_book = hub.begin(1, KIND_TRADE, None, 1000, 900, Decimal("10000"), 0, 0, run_id="run-book")
+    run_btc = hub.begin(1, KIND_ALERT, "BTCUSDT", 1005, 900, Decimal("10000"), 1, 0, run_id="run-btc")
+    run_book.prompt("sys-book", "inst-book")
+    run_book.call_start()
+    run_book.token("hello ")
+    run_book.call_end("hello world", [ToolCallItem("c1", "klines", "{}"), ToolCallItem("c2", "web_search", "{}")])
+    run_book.tool_result("c1", "klines", "X" * 3000)
+    run_book.tool_result("c2", "web_search", "W" * 3000)
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+    hub.subscribe_sink(1, lambda ev, data: (captured.append((ev, data)), True)[1])
+    # Replay includes both active runs tagged with their respective run IDs
+    book_events = [(ev, d) for ev, d in captured if d["run"] == "run-book"]
+    btc_events = [(ev, d) for ev, d in captured if d["run"] == "run-btc"]
+    assert book_events[0][0] == "run_start"
+    assert btc_events[0][0] == "run_start"
+    tool_res = [d for ev, d in book_events if ev == "tool_result"]
+    assert len(tool_res[0]["preview"]) == WakeTrace.PREVIEW_CHARS
+    assert len(tool_res[1]["preview"]) == 3000  # web_search is NOT truncated!
+
+    run_book.finish(DECISION_STATUS_OK, None, Decimal("10050"), 120, 1, 50)
+    run_book.end(99)
+    run_btc.finish(DECISION_STATUS_OK, None, Decimal("10050"), 80, 1, 30)
+    run_btc.end(100)
+
+    # Runner tests: <30s SKIPPED, bust-out < 100 USDT -> LIQUIDATED, 401 -> immediate PAUSED
+    t = AiTraderRecord(user_id=10, name="RunnerBot", status=STATUS_RUNNING, symbols="BTCUSDT", interval_code="1h", sim_user_id=401)
+    tid = await repo.insert_trader(t)
+    sim.equities[401] = Decimal("10000")
+
+    boundary = 3_600_000 * 500_000
+    # 1. Budget < 30s -> SKIPPED
+    late_runner = TraderWakeupRunner(
+        repo, sim, FakeLlmFactory(), hub, clock_ms=lambda: boundary + 3_600_000 - 20_000
+    )
+    skipped = await late_runner.wake(t, boundary, WakeRound(WakeScope.book(t), boundary))
+    assert skipped.status == DECISION_STATUS_SKIPPED
+
+    # 2. Immediate pause on HTTP 401
+    class AuthError(RuntimeError):
+        status_code = 401
+
+    auth_runner = TraderWakeupRunner(
+        repo, sim, FakeLlmFactory(client_responses=[AuthError("401 Unauthorized")]), hub, clock_ms=lambda: boundary + 1_000
+    )
+    err_dec = await auth_runner.wake(t, boundary, WakeRound(WakeScope.book(t), boundary))
+    assert err_dec.status == DECISION_STATUS_ERROR
+    fresh = await repo.get_trader(tid)
+    assert fresh is not None and fresh.status == STATUS_PAUSED
+
+    # 3. Bust-out < 100 USDT -> LIQUIDATED
+    await repo.update_trader_fields(tid, {"status": STATUS_RUNNING})
+    sim.equities[401] = Decimal("99.50")
+    bust_runner = TraderWakeupRunner(repo, sim, FakeLlmFactory(), hub, clock_ms=lambda: boundary + 2_000)
+    await bust_runner.wake(t, boundary, WakeRound(WakeScope.book(t), boundary))
+    fresh2 = await repo.get_trader(tid)
+    assert fresh2 is not None and fresh2.status == STATUS_LIQUIDATED
+
+
+@pytest.mark.asyncio
+async def test_verifier_regressions_unauthorized_unreported_rejected_open_and_preset_stops_step() -> None:
+    """Regression coverage for verifier audit defects #1, #3, #4, #5."""
+    from wiib_agent.devices.protocols import is_unauthorized_error
+    from wiib_agent.llm.types import UpstreamRejectedError
+
+    # Defect #1: Core UpstreamRejectedError(401/403, ...) stores HTTP status on `.status`
+    assert (
+        is_unauthorized_error(
+            UpstreamRejectedError(401, "Anthropic stream error: authentication_error invalid x-api-key")
+        )
+        is True
+    )
+    assert is_unauthorized_error(UpstreamRejectedError(403, "permission_error")) is True
+    assert is_unauthorized_error(UpstreamRejectedError(500, "internal_server_error")) is False
+
+    # Defect #3 & #4: Whole-book renders symbol events; single-symbol only clears its own symbol's events;
+    # rejected open_position logs status='rejected' (does NOT inflate cited_open)
+    repo = InMemoryTraderRepository()
+    sim = FakeSimClient()
+    hub = TraderLiveHub()
+    unreported = UnreportedEventsStore(repo)
+    trader = AiTraderRecord(
+        user_id=2, name="RegBot", status=STATUS_RUNNING, symbols="BTCUSDT,ETHUSDT", sim_user_id=501
+    )
+    tid = await repo.insert_trader(trader)
+    sim.equities[501] = Decimal("10000")
+    await unreported.add(
+        tid,
+        [
+            {"symbol": "BTCUSDT", "text": "BTC partial TP\n"},
+            {"symbol": "ETHUSDT", "text": "ETH partial TP\n"},
+        ],
+    )
+
+    citations_seen: list[tuple[set[int], bool]] = []
+
+    class _RegFactory:
+        async def resolve_endpoint(self, user_id: int, **kwargs: Any) -> EndpointConfig:
+            return EndpointConfig(id=1, user_id=user_id, name="Ep", model="m1", is_default=True)
+
+        async def build_client(self, user_id: int, *, tools: Sequence[ToolDef] = (), **kwargs: Any) -> FakeLlmClient:
+            return FakeLlmClient(
+                [
+                    LlmResponse(
+                        text="",
+                        tool_calls=[ToolCallItem("tc1", "open_position", '{"symbol":"BTCUSDT"}')],
+                    ),
+                    LlmResponse(text="[BTCUSDT]\nSkipped opening per #7."),
+                ],
+                tools=tools,
+            )
+
+        async def test_connection(self, endpoint: EndpointConfig) -> str | None:
+            return None
+
+    class _RegToolBuilder:
+        def build_trader_tools(self, context: Any) -> list[ToolDef]:
+            return [
+                ToolDef(
+                    name="open_position",
+                    description="open",
+                    parameters={},
+                    handler=lambda **kw: "REJECTED: insufficient margin",
+                )
+            ]
+
+    runner = TraderWakeupRunner(
+        repo,
+        sim,
+        _RegFactory(),  # type: ignore[arg-type]
+        hub,
+        tool_builder=_RegToolBuilder(),  # type: ignore[arg-type]
+        unreported=unreported,
+        on_citations=lambda _tid, _rnd, ids, opened: citations_seen.append((set(ids), opened)),
+    )
+
+    # Single-symbol round for BTCUSDT must clear ONLY BTCUSDT event, preserving ETHUSDT event!
+    btc_rnd = WakeRound(WakeScope.of(trader, "BTCUSDT"), 1_700_000_000_000)
+    dec_btc = await runner.wake_triggered(trader, [], btc_rnd)
+    actions = json.loads(dec_btc.actions_json or "[]")
+    assert actions[0]["status"] == "rejected"
+    assert citations_seen == [({7}, False)]  # rejected open_position MUST NOT set opened=True!
+    remaining = await unreported.read(tid)
+    assert len(remaining) == 1 and remaining[0]["symbol"] == "ETHUSDT"
+
+    # Whole-book round renders & clears remaining symbol-specific ETHUSDT event
+    book_rnd = WakeRound(WakeScope.book(trader), 1_700_000_001_000)
+    dec_book = await runner.wake_triggered(trader, [], book_rnd)
+    assert "ETH partial TP" in (json.loads(dec_book.trace_json or "{}").get("prompt", {}).get("instruction", ""))
+    assert await unreported.read(tid) == []
+
+    # Defect #5: PresetExecutor._move_stop checks tightest stop across ALL stopLosses, and _close aligns to stepSize
+    sim.positions[501] = [
+        {
+            "id": 91,
+            "symbol": "DOGEUSDT",
+            "side": "LONG",
+            "quantity": 105,
+            "markPrice": 0.25,
+            "stopLosses": [{"price": 0.20, "quantity": 50}, {"price": 0.23, "quantity": 55}],
+        }
+    ]
+    preset = PresetExecutor(repo, sim)
+    # 0.22 is looser than tightest LONG stop 0.23 -> MUST BE REJECTED!
+    w_loose = AiTraderWatchRecord(
+        trader_id=tid,
+        round_no=1,
+        symbol="DOGEUSDT",
+        for_symbol="DOGEUSDT",
+        kind=WATCH_TOUCH_ABOVE,
+        level=Decimal("0.25"),
+        note="loose stop",
+        action_json=json.dumps({"type": ACTION_MOVE_STOP, "positionId": 91, "stopLossPrice": 0.22}),
+    )
+    await repo.insert_watch(w_loose)
+    wake_on_fail = await preset.execute(w_loose, Decimal("0.25"), 1_700_000_002_000)
+    assert wake_on_fail is True and w_loose.action_ok is False
+
+    # Partial close 50% of 105 DOGEUSDT (stepSize=1) -> FLOOR to 52 (not 52.5!)
+    w_close = AiTraderWatchRecord(
+        trader_id=tid,
+        round_no=1,
+        symbol="DOGEUSDT",
+        for_symbol="DOGEUSDT",
+        kind=WATCH_TOUCH_ABOVE,
+        level=Decimal("0.25"),
+        note="half close",
+        action_json=json.dumps({"type": ACTION_CLOSE, "positionId": 91, "closePercent": 50}),
+    )
+    await repo.insert_watch(w_close)
+    await preset.execute(w_close, Decimal("0.25"), 1_700_000_003_000)
+    assert sim.closed_requests[-1][1]["quantity"] == 52.0

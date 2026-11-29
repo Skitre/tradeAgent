@@ -1,0 +1,56 @@
+# Agent-side wording: workbench session ownership, the BYOK endpoint library, admin panels.
+# The admin section is admin-only, but still follows the interface language - admins switch to English too.
+agent:
+  chat:
+    sessionNotFound: That session does not exist or is not yours
+    sessionRunning: This session is still running or has a follow-up pending - delete it once it finishes
+    approvalExpired: That approval request has expired - start it again
+    pickExpired: This picker has expired (it timed out, or the turn is already over)
+    untitled: (untitled)
+
+  # BYOK endpoint library (the /ai model-config page): validation and probe wording. {{reason}} is the upstream error verbatim, untranslated
+  endpoint:
+    limitReached: "Endpoint limit reached ({{max}} max)"
+    notFound: No such endpoint
+    unknownPurpose: Unknown purpose
+    nameInvalid: A name is required, at most 32 characters
+    baseUrlRequired: baseUrl is required
+    modelRequired: model is required
+    protocolRequired: apiProtocol is required
+    protocolInvalid: The protocol must be openai, responses, anthropic or gemini
+    effortTooLong: "The reasoning level is at most {{max}} characters; leave it blank to omit it"
+    contextWindowInvalid: "The context window must be between {{min}}K and {{max}}K"
+    apiKeyRequired: apiKey is required
+    apiKeyRequiredNewHost: The baseUrl now has a different host, port or http/https - re-enter the apiKey
+    connectFailed: "Model connectivity test failed: {{reason}}"
+    # Endpoints with web search ticked: the connectivity test, creating, and saving an edit that just ticked search or
+    # changed protocol/URL/model/key/reasoning effort/Antigravity source all probe search once
+    searchUnsupported: "The endpoint is reachable, but this endpoint or model does not support web search - untick \"Web search\". Upstream reason: {{reason}}"
+    searchProbeUnreachable: "Web search is ticked, but the probe request failed (unreachable, rate-limited or a temporary upstream error), so its support can't be confirmed. Try again later, or untick \"Web search\". Upstream reason: {{reason}}"
+    # Rejections from the SSRF guard (BaseUrlGuard)
+    baseUrl:
+      malformed: baseUrl is not a valid URL
+      schemeUnsupported: baseUrl must use http or https
+      hostMissing: baseUrl is missing a host name
+      hostUnresolvable: baseUrl host name cannot be resolved
+      privateBlocked: baseUrl must not point at a private or local address
+
+  # Admin: LLM configs and feature-slot assignment
+  admin:
+    apiKeyRequired: apiKey is required
+    apiKeyRequiredNewHost: The baseUrl now has a different host, port or http/https - re-enter the apiKey
+    baseUrlRequired: baseUrl is required
+    nameRequired: A name is required
+    modelRequired: model is required
+    effortTooLong: The reasoning level is at most {{max}} characters; leave it blank to omit it
+    protocolUnsupported: The protocol must be openai, responses, anthropic or gemini
+    configNotFound: No such config
+    configInUse: This LLM config is referenced by a feature slot and cannot be deleted
+    savedButTranslatorBroken: Saved, but the news translation model could not be built (see the server log) - until it is fixed, news is stored in Chinese only
+    assignedButTranslatorBroken: Assignment saved, but the news translation model could not be built (see the server log) - until it is fixed, news is stored in Chinese only
+    paramsIncomplete: "Incomplete parameters: {{what}}"
+    llmConfigNotFound: "No such LLM config (id={{id}})"
+    llmConfigNoModel: "The LLM config '{{name}}' has no model name - fill it in under Configure LLM first"
+    connectFailed: "Connectivity test failed: {{reason}}"
+    backfillCountInvalid: "The count must be between 1 and {{max}}"
+    backfillFailed: "The API failed after the latest {{fetched}} items (see the server log); {{inserted}} new items were stored"

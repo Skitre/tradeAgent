@@ -1,0 +1,93 @@
+# AI Trader interface wording: config validation, action-panel receipts, wake/review blocking reasons.
+# This is a different catalog from prompts/<lang>/trader.yml: that one holds the prompts fed to the
+# model (following the owner's user.lang), this one holds what the user reads (following X-Lang).
+trader:
+  limitReached: At most {{max}} AI Traders per account
+  notFound: No such trader
+  notOwner: You can only watch your own trader
+  liquidatedRound: This round ended in liquidation - reset for a new round first
+  # {{reason}} is whatever the upstream endpoint returned, passed through untranslated
+  connectFailed: "The model connectivity check failed: {{reason}}"
+
+  noEndpoint: No model endpoint available yet - add one under Model config on the AI page first
+
+  # Deleting a trader: irreversible, name must match, refused mid-wake
+  delete:
+    nameMismatch: The name does not match - type this trader's name exactly
+    busy: It is waking up or being reviewed right now - delete once that finishes
+
+  # Resetting into a new round: refused mid-wake or mid-review, and when the old account cannot be closed out
+  reset:
+    busy: It is waking up or being reviewed right now - reset once that finishes
+    # {{reason}} is the refusal from sim
+    closeOutFailed: "The old account's positions and orders could not be cleared, so nothing was reset - try again shortly: {{reason}}"
+
+  # Ignore mark (stale) on settled trades: curates the AI's own material, public record untouched
+  plan:
+    notFound: Trade plan not found
+    notClosed: Only settled trades can be ignored
+    staleRequired: Missing required field 'stale'
+
+  # Owner actions on the experience ledger
+  experience:
+    notFound: That experience entry was not found, or its current state does not allow this action
+    pinnedRequired: Missing required field 'pinned'
+    reasonRequired: Retiring needs a reason (the review model is told not to bring the idea back)
+
+  # Entry validation for create / update config
+  config:
+    nameRequired: A name is required, up to 32 characters
+    nameTaken: You already have a trader with this name (case-insensitive) - pick another name
+    badInterval: The heartbeat interval must be 1h or 4h
+    windowNeverWakes: No {{interval}} candle closes inside that wake window, so it would never wake up. Widen the window or change the interval
+    symbolRequired: Pick at least one coin to trade
+    tooManySymbols: "At most {{max}} symbols (each wake-up's tool budget and attention are split per symbol)"
+    symbolNotAllowed: "Coin outside the tradable set: {{whitelist}}"
+    promptTooLong: Trading instructions are at most 4000 characters
+    leverageRange: The leverage range must sit within 1~{{max}}x
+    leverageInverted: The lower bound of the leverage range cannot exceed the upper bound
+    marginRange: The margin cap per position must be between 0.1% and 50%
+    hedgeNeedsTwoSlots: Hedging needs two position slots, so it cannot be on while only one position is allowed
+    alertMultTooLow: The sensitivity multiplier cannot go below 1.0 (thresholds may only be raised)
+    equityDropRange: The equity drawdown alert must be between {{min}}% and {{max}}% (turn it off if you do not want it)
+    # Wake-window parse failures. WakeWindow.parse throws these keys; TraderService renders them
+    window:
+      format: The wake window must look like HH:mm-HH:mm, e.g. 21:00-08:30
+      sameEnds: The wake window cannot start and end at the same time (to run all day, just turn the window off)
+      badTime: That is not a valid time of day (hours 0-23, minutes 0-59)
+      minuteStep: Wake-window minutes must be a multiple of 5 (candles close every 5 minutes)
+
+  # Owner note: one unread note at a time, overwriting. The two tails below are appended when they apply
+  note:
+    empty: The note cannot be empty
+    saved: Noted - the next {{n}} wake-ups will carry it
+    savedCovered: "; it replaced your previous unread note"
+    savedTruncated: "; anything past {{max}} characters was trimmed"
+    none: There is no unread note right now
+    cleared: Note withdrawn - the trader will not see it
+
+  # Manual wake-up
+  wake:
+    started: Wake-up triggered; the trader is deciding in the background and the result will show up on the arena decision timeline shortly
+    paused: The trader is paused{{why}}, and a manual wake-up does not bypass that - start it on the My Trader page first
+    pausedWhy: " ({{reason}})"
+    liquidated: This round ended in liquidation - reset for a new round on the config page before trading again
+    intervalRetired: This trader's wake interval has been retired, so it cannot be woken
+    budgetTooTight: Less than {{seconds}}s to the next candle close - there is not enough time budget for this round. Wait for the candle to close
+    busy: A whole-board wake-up is already running, so this manual one is skipped (only one whole-board round runs at a time)
+
+  # On-demand review (the unified review, any time)
+  review:
+    started: Unified review started; a REVIEW entry will appear on the arena decision timeline in a few minutes. A failure leaves an ERROR entry, so it never just goes quiet
+    noMaterial: No trade is ready for a unified review right now (a trade joins once it has been closed for 24h and debriefed) and there is no new opening action, so it was skipped (no model call spent)
+    busy: It is reviewing right now (a debrief or a unified review is running) - try again once that one finishes
+
+  # Debrief one trade now (from its trade card)
+  debrief:
+    started: Debrief of this trade started; a debrief will appear on the decision timeline in a few minutes and this card will show it as debriefed. A failure leaves an ERROR entry
+    notFound: This trade is not among this round's closed trades
+    tooEarly: This trade just closed and its closing candle is not in yet; try again in a few minutes
+    noPlan: This trade has no trading plan bound to it, so it cannot be debriefed
+    stale: This trade is ignored, so it is not debriefed
+    done: This trade has already been debriefed
+    roundRunning: A wake round that was running when this trade closed has not finished yet (it may be the one that closed it); try again once it finishes

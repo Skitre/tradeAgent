@@ -1,0 +1,475 @@
+# Tool description catalog (English). This is the only copy of each tool description: @Tool carries
+# just the name and LocalizedToolCallbacks takes the tool.<name> entry from here; a tool with no entry
+# fails when its callbacks are built.
+# A description only says what can be looked up — never "look up more / look up less". That is an
+# open decision the system prompt hands to the model.
+tool:
+  # News tool: the language is baked into the instance at graph-build time; this entry is the
+  # description only — which language the bodies come in is not the model's choice.
+  news_search: |-
+    Important news flashes (title + full body + source + time). A flash is already the complete
+    text — there is no such thing as deep-reading a single one.
+    With no arguments: the latest batch. With keyword (matched in title or body, Chinese and English
+    both searched) or hours (how far back to look, 1-168; 24 when only a keyword is given): search the
+    local archive, newest first, at most 30 flashes.
+
+  # Local web_search: sends a separate search-only request
+  web_search: |-
+    Search the web for the query. Returns an answer written from the search results (answer) and the
+    sources it drew on (sources: title and url). Returns available=false when no search event was received;
+    this does not prove there was no relevant event. Sources do not verify every claim in the answer.
+
+  # Deep analysis: one call = 3 deep-model calls; the description nails down "expensive" and "needs the user's nod".
+  # Word for word the same as the zh entry apart from the trigger phrases: the description is read by the
+  # model, the trigger phrases have to match what the user actually types, so only those follow the language.
+  run_deep_analysis: |-
+    Run a full deep market analysis (Bull vs Bear adversarial debate + Judge verdict) for a symbol.
+    ONLY call when the user EXPLICITLY asks with words like "deep dive"/"full analysis"; for ordinary
+    trend/outlook questions answer from your tools directly - never call this uninvited.
+    EXPENSIVE: costs 3 deep-model LLM calls. Requires user approval per session.
+    If the result status is PENDING_APPROVAL, tell the user approval is needed and why - the UI
+    will show a confirmation card; after they approve, call this tool again to execute.
+    Once approved it runs in the background: status RUNNING means it has started. Answer what you
+    can now and tell the user the verdict follows; do not call it again or wait for it - you will
+    be woken with the report (narrative, bull/range/bear scenario distribution, invalidation
+    condition, noDirection flag) when it is done.
+
+  # Dispatch a background worker agent: the preset fixes tools and model, the main agent writes the brief; returns at once, the report wakes the main agent
+  delegate: |-
+    Hand a self-contained sub-task to a background worker agent and return at once.
+    worker: "researcher" (reads the news flashes and, when the endpoint allows, the web; returns a sourced
+    digest) or "analyst" (pulls live market data and indicators for symbols; returns a structured brief).
+    brief: the whole task in one message - objective, scope (symbols / time range / sources), what the
+    report must contain and roughly how long it may be. The worker sees nothing of this conversation.
+    Returns {runId, status: "running"} immediately: keep answering what you can, do not wait or poll;
+    you will be woken with the worker's report. Several may run at once up to the user's limit;
+    a refusal comes back as {error} - then do that part yourself with your own tools.
+
+  # ---- Market/indicator data tools (shared by the chat main agent and trader wake-ups) ----
+  # English entries are the annotation text verbatim; the annotation stays as the last-resort fallback.
+  market_snapshot: |-
+    Get a real-time cross-section of a crypto perpetual symbol: the latest raw reading from each data
+    source, with no scoring. A section that is absent means that source was not available this time.
+    Times are UTC+8.
+    - asOf: when this snapshot was collected (it is cached for up to a minute)
+    - lastPrice; atr is the 5m atr14 — for stop distances use the atr14 of your own timeframe from `indicators`
+    - price_change: {5m,15m,30m,1h,4h,24h} percent change per window
+    - accountLongShort: Binance long/short account ratio, latest 5m point: ratio, longAccount and shortAccount
+      (shares of accounts), plus low24h / high24h = the lowest and highest ratio over the last 24h
+    - openInterest: latest 5m point in coins and usd, the same one hour earlier (coins1hAgo / usd1hAgo) and
+      at the earliest point fetched, about 4h back (coinsEarliest / usdEarliest, earliestTime)
+    - topTraderPositionLongShort: top traders' position long/short ratio, latest 5m point, and the earliest
+      point fetched, about 2h back (ratioEarliest, earliestTime)
+    - takerVolume5m: taker buy and sell volume (in coins) and their ratio over the latest 5m
+    - funding: current rate as a raw decimal per settlement (0.0001 = 0.01%), nextFundingTime, markPrice, indexPrice
+    - liquidations: last5m and last30m, each with longUsd (longs liquidated), shortUsd (shorts liquidated) and
+      count. Binance only; its liquidation stream is sampled, not complete, so the amounts are a lower
+      bound and fall further short the faster the market moves; only for coins the platform collects liquidations for
+    - futuresBookTop5 / spotBookTop5: total bid quantity and ask quantity (coins) over the top 5 levels
+    - trades3m: taker buy and taker sell notional (USDT) over the last 3 minutes, how much of each came from
+      single trades above largeThresholdUsd (the same threshold for every coin), and the trade count;
+      only for coins the platform streams trades for
+    - spotPerpBasisBps: perp premium over spot in basis points; positive = perp trading rich
+    - fearGreed: "value(label)", 0 = extreme fear, 100 = extreme greed
+    - qualityFlags: each NO_* names an input that is missing
+    To see how open interest and the ratios moved over time, use derivatives_history.
+
+  option_iv: |-
+    Get option implied-volatility context for a crypto symbol from Deribit.
+    Coverage: BTC/ETH have the DVOL index plus ATM IV; SOL/XRP have ATM IV only
+    (USDC-settled options, no DVOL); other symbols have no option data.
+    - dvolIndex: Deribit's 30-day implied volatility index (annualized %), present only for BTC/ETH
+    - ivSummary: ATM_IV = mark IV of the call nearest the money in the nearest expiry
+      more than a day away, annualized %;
+      25d_skew = avg IV of calls 5-8% OTM minus avg IV of puts 5-8% OTM
+      (positive = calls richer; 0 = not enough strikes to compute);
+      term_slope = ATM IV of the next expiry minus the nearest (positive = further expiry priced higher)
+    Useful for judging whether the options market is pricing in larger moves than realized volatility suggests.
+
+  funding_history: |-
+    Get recent funding rate history (last 30 settlements; the interval is per contract, 8h for
+    most, 4h or 1h for some) plus the next funding time and current mark price for a crypto
+    perpetual symbol. Rates are raw decimals per settlement: 0.0001 = 0.01%. Useful for carry judgment:
+    persistently positive funding = longs paying shorts (crowded long), negative = the opposite.
+
+  orderbook_depth: |-
+    Get the top 10 bid/ask levels (price, quantity) of the futures orderbook for a crypto
+    perpetual symbol. Useful for seeing where large resting orders (walls) sit relative to
+    current price when choosing limit order placement or judging near support/resistance.
+
+  klines: |-
+    Get raw OHLCV candlesticks for a crypto perpetual symbol from Binance futures.
+    Returns a fixed 192 rows [openTime(ms), open, high, low, close, volume], oldest first;
+    the last row is the current still-forming candle (its close is the live price,
+    its volume is only partial) and the bar that just closed is the row before it. Tell
+    whether the last row is still forming by its openTime: openTime plus one interval later
+    than now means it is still running. This is the only tool that includes that forming row;
+    `indicators` and `kline_structure` work on closed bars only.
+    interval: 5m/15m/1h/4h/1d — 192 bars span 16h / 2d / 8d / 32d / 192d respectively.
+    Optional endTime ("yyyy-MM-dd HH:mm", UTC+8) ends the window at that past moment instead of now
+    (the bar containing it is the last one) — for a specific day or the stretch around an event.
+    The three tools called with the same endTime still read one shared window.
+    Call it when your method requires reading the candles bar by bar: verifying candle
+    patterns, applying your own swing or structure definition, or inspecting a stretch
+    that `kline_structure` pointed you at. This is the only tool that gives you every
+    bar — `kline_structure` carries raw candles too, but only the recent ones and those
+    around each key point.
+    If you also call `kline_structure` on the same symbol+interval, pass
+    includeBars=false there so its focus_bars don't repeat these rows.
+
+  indicators: |-
+    Get the full classic technical indicator set for a crypto perpetual symbol, computed
+    on the requested interval (5m/15m/1h/4h/1d) over the closed candles of the same 192-bar
+    window `klines` returns. The still-forming candle is left out, so "last bar" below always
+    means the bar that just closed. With endTime the window ends at that past moment instead
+    (the same window `klines` gives for the same endTime). Fields:
+    ma7/ma25/ma99 + ema12/ema20/ema26 (moving averages); ma_alignment: 1 = MA7>MA25>MA99 bullish
+    stacking, -1 = bearish stacking, 0 = tangled;
+    rsi14 + rsi14_trend (>70 overbought, <30 oversold);
+    macd_dif/dea/hist + macd_hist_trend (momentum); macd_cross appears only when a golden/death
+    cross happened on the last bar, otherwise the field is absent;
+    boll_upper/mid/lower + boll_pb (%B on a 0-100 scale: >100 closed above the upper band, <0 below
+    the lower band, 50 at the middle) + boll_bandwidth ((upper-lower)/mid*100; shrinking = squeeze,
+    expanding = trending);
+    atr14 (Wilder RMA volatility; common stop-distance unit);
+    kdj_k/d/j; adx + plus_di/minus_di (adx>25 trending, <15 ranging; direction = which DI is larger);
+    obv/obv_ma20/obv_trend + volume_ma20/volume_ratio (volume confirmation; volume_ratio = last bar
+    volume / 20-bar average);
+    close_trend. Every *_trend field is one of rising_5 (5 consecutive rises), falling_5, mostly_up,
+    mostly_down, sideways.
+
+  kline_structure: |-
+    Structural summary of the closed candles in the same 192-bar window that `klines`
+    returns — path, segments, volume-by-price and key levels, computed for you. The
+    still-forming last row of `klines` is left out. Neutral facts only: no trend or
+    reversal calls, that judgement is yours. With endTime the window ends at that past moment
+    instead (the same window `klines` gives for the same endTime).
+    Read these before using the numbers:
+    - atr14 is Wilder RMA — the exact same value the `indicators` tool reports. avg_tr_* is a
+      plain arithmetic mean of True Range: shorter memory, tracks current volatility, and is
+      NOT ATR. Never mix the two.
+    - swings are local extremes over ±swingWindow bars. The last swingWindow bars can never
+      qualify (their right side isn't confirmed yet), so a turn that just happened is missing.
+    - segments_swing (price and volume leg by leg between swing points) is returned only with
+      includeSwingSegments=true. It cuts at swing points and adjacent segments SHARE their
+      boundary bar, so their volumes add up to more than volume.total. Do not sum them.
+    - every idx refers to the same row order as `klines` on this symbol+interval; the forming
+      row is simply absent here. If a bar closed between the two calls the window has slid by
+      one row — match rows by time_ms / openTime then, not by idx.
+    What you get is the computed path plus focus_bars — the last N candles and the ones
+    around each key point; `klines` is the tool that hands you every raw bar instead.
+
+  # ---- Derivatives statistics series (shared by the chat main agent and trader wake-ups): how the market_snapshot quantities moved, Binance only ----
+  derivatives_history: |-
+    Time series of Binance USDT-M perpetual derivatives statistics for a crypto symbol: the last 30
+    points at the given period (1h = the last 30 hours, 4h = 5 days, 1d = 30 days; Binance keeps
+    only 30 days). Binance only, not a cross-exchange total. One row per point, oldest first, time
+    in UTC+8:
+    - oi: open interest in coins; oiUsd: the same in USD
+    - accountLsr: among all accounts holding a position, net-long accounts / net-short accounts
+      (a head count, so retail-weighted)
+    - topTraderPositionLsr: the top 20% of accounts by margin balance, long position notional /
+      short position notional
+    - takerBuySellRatio: taker buy volume / taker sell volume within the period; takerBuyVol /
+      takerSellVol are those two volumes in coins
+    A series Binance did not return is listed in `unavailable` and its fields are missing from the
+    rows. market_snapshot gives only the latest reading of these; this gives how they moved.
+
+  # ---- Economic calendar (on the chat main agent; the trader gets it injected into its opening message, not as a tool) ----
+  econ_calendar: |-
+    US macro economic calendar: TradingView high-impact US events only, no other countries.
+    Without indicator: events published in the last 3 days (with actual values) and scheduled in the
+    next 7 days. With indicator (keyword matched against event titles, case-insensitive): the latest
+    12 events whose title contains it, newest first, including the next scheduled one. A broad keyword
+    mixes several series ("Inflation Rate" hits YoY / MoM / Core); for one series pass the full title,
+    e.g. "Inflation Rate YoY".
+    Titles follow TradingView naming: CPI is "Inflation Rate YoY/MoM" (core: "Core Inflation Rate"),
+    NFP "Non Farm Payrolls", PCE "Core PCE Price Index MoM", Fed decision "Fed Interest Rate Decision",
+    minutes "FOMC Minutes", unemployment "Unemployment Rate".
+    Fields: time (UTC+8), title, actual, forecast, previous. An event with forecast/previous is
+    numeric: past time and no actual means not published yet; neither forecast nor previous means
+    a speech or meeting.
+
+  # ---- Hyperliquid whale positions (shared by the chat main agent and trader wake-ups): the Coin page's latest snapshot, buckets trimmed to the largest few ----
+  whale_positions: |-
+    Hyperliquid whale positions for a crypto symbol (BTC / ETH / SOL / XRP / DOGE only): the large
+    leveraged perp positions of a daily-qualified address pool (accounts worth >= $1M or holding a
+    >= $1M position; poolSize = addresses in the pool), snapshotted every 10 minutes (observedAt, UTC+8).
+    Only positions >= $100k count. On-chain Hyperliquid data, not Binance.
+    - price: Hyperliquid mark price at the snapshot
+    - long / short: count = addresses on that side; notional = total position value USD; wavgEntry =
+      size-weighted average entry; medianEntry = median entry across addresses; top1Share = the largest
+      address's share of that side's notional; upnl = total unrealized PnL USD. count=0 = nobody on that
+      side, and the other fields are then absent
+    - liqAbove / liqBelow: short (above price) / long (below price) liquidation notional within 5% of
+      price, and the bucket price where it peaks; absent = nothing within 5%
+    - hlOpenInterest: Hyperliquid whole-market open interest of the coin, USD; coverage = pool notional
+      divided by it, per side
+    - entryClusters / liqClusters: per side, the 5 price buckets holding the most notional by entry
+      price / by liquidation price (bucketWidth = 0.25% / 0.5% of price, price = bucket lower bound);
+      an average hides a two-peaked cost base, the clusters show it
+    The sample is small and whale-dominated (read count, top1Share, coverage) and off-platform hedges
+    are invisible.
+
+  # ---- Cross-asset snapshot (on the chat main agent): US equities, the dollar, Treasuries, VIX, gold and oil via Yahoo ----
+  cross_asset_snapshot: |-
+    Macro cross-asset snapshot (Yahoo Finance): S&P 500 and Nasdaq Composite (cash indices, move only
+    in US hours), S&P 500 and Nasdaq 100 futures (trade nearly 24h), US Dollar Index, US 10-year
+    Treasury yield (in %), VIX, gold futures (USD/oz) and WTI crude futures (USD/bbl). Per instrument:
+    price, changePct1d = change vs the previous close in %, changePct5d = change vs the close 5 sessions
+    ago in %, time = quote time (UTC+8). For the 10Y yield the changes are % moves of the yield level
+    itself, not basis points. Compare time with now: outside US hours a cash index is just the last
+    close. Unofficial source; quotes may lag by up to 15 minutes.
+    Gold and oil also trade as platform contracts (XAUUSDT / CLUSDT); that is the platform contract
+    price, looked up with market_snapshot.
+
+  # ---- Money flows (on the chat main agent): TFTC's BTC spot ETF flows + DefiLlama's stablecoin supply, daily ----
+  fund_flows: |-
+    Money-flow snapshot, two parts, both daily data (amounts in millions of USD, "Musd"):
+    - btcSpotEtf: US spot Bitcoin ETFs (TFTC, compiled from issuer disclosures). updatedThrough = the
+      last session in the data; daily = net flow per session for the last 10 sessions;
+      cumulativeNetFlowMusd = net inflow since the January 2024 launch; totalNetAssetsMusd = total
+      net assets; latestPerEtfMusd = the last session's net flow per fund, keyed by fund ticker
+      (IBIT, FBTC, GBTC, ...; "BTC" there is the Grayscale Bitcoin Mini Trust, not bitcoin itself).
+      Bitcoin ETFs only; ETH ETF flows are not included.
+    - stablecoins: USD-pegged stablecoin circulating supply (DefiLlama). total = all USD stablecoins,
+      usdt / usdc each: mcapMusd = current supply, change7dMusd / change30dMusd = change vs 7 / 30
+      days ago. Net issuance = fiat entering crypto, net redemption = leaving.
+    A part that could not be fetched is listed in `unavailable`. attribution is the ETF data's
+    source line.
+
+  # ---- The trader read-only profile tools (held by the chat main agent; userId baked in at leaf build) ----
+  trader_list: |-
+    List all of the current user's AI traders in brief: name, status (RUNNING/PAUSED/LIQUIDATED),
+    return of the current round (pnlPct, %), heartbeat interval, traded symbols and the model it runs on.
+    Returns hasTrader=false when the user has not created a trader yet.
+
+  trader_overview: |-
+    Get the current user's AI trader profile: status (RUNNING/PAUSED/LIQUIDATED and why),
+    equity vs initial balance, round number, traded symbols, wake interval, risk spec,
+    last / next wake-up time and why it cannot be woken right now (null when it can),
+    and the FULL review memory notes (what it has learned so far).
+    Returns hasTrader=false when the user has not created a trader yet.
+    The optional trader is a trader name (see trader_list, case-insensitive); trader in the result names the trader this data belongs to.
+
+  trader_positions: |-
+    Get the current open positions of the user's AI trader: symbol, side, quantity,
+    entry price, leverage, unrealized PnL and the currently active stop-loss/take-profit orders.
+    Returns hasTrader=false when the user has not created a trader yet.
+    The optional trader is a trader name (see trader_list, case-insensitive); trader in the result names the trader this data belongs to.
+
+  trader_decisions: |-
+    Get the recent decision timeline of the user's AI trader, newest first. Each entry has
+    kind (TRADE=scheduled wake / ALERT=volatility wake / MANUAL=owner's manual wake / EVENT=position-event wake / WATCH=watch-condition hit / DRAWDOWN=equity-drawdown wake / REVIEW=unified review),
+    status, equity, the tools it called, and its FULL reasoning text. A trade action that did not go through
+    carries its outcome in brackets after the tool name, e.g. open_position(rejected), close_position(not_attempted).
+    Can be narrowed to one kind.
+    Use this to answer "why did it do that trade" - the reasoning text is the answer.
+    The optional trader is a trader name (see trader_list, case-insensitive); trader in the result names the trader this data belongs to.
+
+  trader_plans: |-
+    Get the trading plans of the user's AI trader: all live plans plus the recently closed ones.
+    Each plan carries the thesis (playType), the data it cited (signalsUsed), the invalidation
+    condition, entry/stop/target prices and the revision history of stop-loss moves.
+    The optional trader is a trader name (see trader_list, case-insensitive); trader in the result names the trader this data belongs to.
+
+  trader_trades: |-
+    Get the closed trades of the user's AI trader, newest first: symbol, side, leverage, entry and
+    close price, realized PnL, open/close time, how it was closed (closeManner: stopLoss / takeProfit /
+    manual / liquidated), the plan behind it (playType, signalsUsed, invalidation condition, original
+    stop and target) and, for a manual close, the close reason: the line it wrote when it closed with a
+    tool, or, when one of its standing orders closed it (closedByPreset=true), that order's condition,
+    note and result. Also count, wins and total
+    realized PnL over the returned trades. Returns hasTrader=false when the user has not created a trader yet.
+    The optional trader is a trader name (see trader_list, case-insensitive); trader in the result names the trader this data belongs to.
+
+  # ---- The three form tools that act on the trader (held by the chat main agent; they only open a form) ----
+  wake_trader: |-
+    Open the "wake trader now" form for the user. IMPORTANT: this does NOT wake the trader.
+    It only shows a card with when it last woke, when it wakes next, and a button the user presses themselves.
+    Waking is EXPENSIVE AND REAL (burns their model budget, MAY OPEN OR CLOSE POSITIONS) - that is exactly
+    why the trigger belongs to the user, not to you.
+    Never say the trader has been woken; say the form is open and waiting for them to confirm.
+    Takes an optional trader (a name): the card highlights that trader, and the user still picks which trader it acts on.
+
+  review_trader_now: |-
+    Open the "run retrospective now" form for the user. IMPORTANT: this does NOT run the retrospective.
+    It only shows a card with the last retrospective time, whether there is new material, and a button
+    the user presses themselves. Running it costs one deep-model call.
+    Never say the retrospective has run or claim to know what it says; say the form is open.
+    Takes an optional trader (a name): the card highlights that trader, and the user still picks which trader it acts on.
+
+  leave_note_to_trader: |-
+    Open the "leave a note" form, pre-filled with the note you drafted from the user's own words.
+    IMPORTANT: this does NOT save the note - the user reviews your draft, sets how many wake-ups it
+    should last, and presses save themselves.
+    A note is a passing remark carried by the next N wake-ups then erased; standing rules belong in the
+    trader's trading instructions on its config page, not here.
+    Never say the note has been saved; say the form is open with your draft in it.
+    Takes an optional trader (a name): the card highlights that trader, and the user still picks which trader gets the note.
+
+  # ---- Wake-up trading tools (the trader's action tools; guards are enforced server-side, the description is the manual) ----
+  # States what comes back and nothing more: the system prompt already says the account state is
+  # injected every round, so an "ALWAYS check" here would be two strong instructions pulling apart.
+  get_account: |-
+    Get your full account state: equity, available (what is still free for new orders after
+    position margin and pending-order reservations), wallet balance, open positions (with id,
+    side, quantity, entry price, leverage, unrealized PnL, liquidation price, current
+    stop-loss/take-profit), pending limit orders, and the watch conditions still armed (whose
+    price is watched, which symbol it was set for, the condition, the note, and for one with a standing
+    order the action the platform takes when it hits). This same state is
+    already injected into your opening message every round (the [Account] block and the commitments
+    block). Use it to confirm changes after your trades, fills that occurred while you were checking
+    data, or changes another round made to the account.
+
+  open_position: |-
+    Open a futures position on your sim account (cross margin) using entries: 1–5 rungs
+    {quantity, limitPrice}. Omit limitPrice for a market rung; at most one market rung per call.
+    Limits go first, market last. Limits must rest within 5% of mark (LONG below, SHORT above).
+    Each rung must meet quantity steps and minimum notional. Leverage must be inside your owner's
+    range and match existing positions/orders. Without a filled same-side position, this batch plus
+    same-side pending margin must fit the equity cap; filled adds are exempt. Leverage tiers are
+    prechecked on existing position + same-side pending + this batch's notional.
+    stopLossPrice is REQUIRED, beyond every entry. Optional takeProfits: up to 3 {price, percent}
+    rungs on the favorable side of every entry, percents sum to at most 100; quantities must meet
+    the step for each entry. Omit takeProfits to place no targets.
+    playType: BREAKOUT/PULLBACK/REVERSAL/TREND_FOLLOW/RANGE/NEWS/FUNDING/OTHER.
+    signalsUsed cites concrete data; invalidationCondition is the market condition that disproves
+    the thesis, not a PnL number. Entries, stop, targets and thesis are recorded in one plan.
+    The receipt lists each rung. If only part of the batch went through, the reply starts with
+    PARTIAL: and the rungs that filled stay. If a rung's outcome is unknown it starts with UNKNOWN: —
+    reconcile with get_account before resubmitting. If the whole batch is refused, rungs already
+    resting are withdrawn and the reply is an ERROR with the reason. facts.batch estimates quantity, weighted
+    entry, notional, round-trip fees, stop distance (% and heartbeat ATR14), loss at stop and equity
+    risk; targets add estimated gain and reward/risk. facts.sameSide estimates the total loss at
+    current stops for this symbol and direction. These are scenarios, excluding exit slippage.
+
+  reverse_position: |-
+    Fully close positionId at MARKET, then open the opposite side of the same symbol at MARKET.
+    quantity and leverage describe the NEW position; quantity need not match the old position.
+    stopLossPrice is REQUIRED for the new side. Optional takeProfits and required playType, signalsUsed and
+    invalidationCondition have the same meaning as open_position; signalsUsed also explains why
+    you are reversing now. The symbol and opposite side are inferred from the current position.
+    The new order is checked against the same opening rules before closing, then checked again
+    using the refreshed account and mark price after closing. Existing same-side exposure is
+    handled like open_position (an add). This is two orders, not an atomic transaction:
+    partial means execution was incomplete; inspect both leg receipts. unknown means
+    an order may have filled, so reconcile with get_account before placing another order.
+    The receipt includes each leg and the new order's facts; opening files a plan.
+    A full close also cancels all unfilled grouped entry orders for the old symbol and direction. Watch conditions remain in place.
+
+  close_position: |-
+    Close (part of) an open position by positionId (from the [Account] block in your opening message, or get_account), at market price.
+    quantity: coins to close; pass the full position quantity to close it entirely.
+    reason: one sentence on why you are closing now.
+    A full close also cancels all unfilled grouped entry orders for this symbol and direction. Partial closes or partial targets leave them resting.
+
+  set_stop_loss: |-
+    Replace the stop-loss of an open position (positionId from the [Account] block in your opening message, or get_account). The new stop
+    always covers the WHOLE position — you do not pass a quantity. Guard: tighten only —
+    LONG stops may only move UP, SHORT stops only DOWN (relative to the current stop); it cannot
+    sit on the far side of the current price (it would fire at once). To exit, use close_position.
+    reason is REQUIRED and becomes part of the position's public plan revision history.
+    First update eligible PENDING entries in the same plan group, then the position. An entry keeps its own stop if the new stop is inside its entry price or is not tighter than its own stop; the receipt lists updated, retained and failed entries. With no filled position yet, cancel the entries with reasons and place them again.
+
+  set_take_profit: |-
+    Replace ALL take-profit orders of an open position (positionId from the [Account] block in your opening
+    message, or get_account) with a new set of rungs: up to 3, each a price plus the percent of the current
+    position it closes (percents sum to at most 100; whatever is left has no take-profit order). An empty
+    array removes every take-profit order. Rungs may move nearer or farther; each must still be on the
+    profit side of the current price (LONG above, SHORT below), otherwise it would fire at once — to leave
+    now, use close_position.
+    reason is REQUIRED (public plan revision history).
+    Update PENDING entries in the same plan group first, then reread the position size and replace its targets. Each entry uses its own quantity; any target below one quantity step rejects the request before changes. An empty array clears targets on both pending entries and the position. With no filled position yet, cancel the entries with reasons and place them again.
+
+  write_plan: |-
+    Backfill a trading plan for an open position that has NO plan record (positionId from the
+    [Account] block in your opening message, or get_account). The stop and the take-profit rungs are
+    copied from the position's current orders.
+    Rejected if the position already has a plan — plans are immutable; the only
+    legal ways to change a thesis are adding to the position or closing and reopening.
+
+  cancel_order: |-
+    Cancel one or more pending limit orders by orderIds (from the [Account] block's pendingOrders in your opening message, or get_account). reason is REQUIRED and records why these entries were cancelled in the plan and its revision history. Partial success starts with PARTIAL:.
+
+  set_watch: |-
+    Replace ALL your watch conditions on one symbol. symbol is the coin whose price is watched: any coin
+    the platform tracks, not only your tradable ones. The platform
+    watches them between wake-ups and wakes you the moment one is met: a non-routine wake-up whose opening
+    names the condition and your note.
+    Every set belongs to a tradable symbol, and a hit wakes the round that handles only that symbol: leave
+    forSymbol out when the watched coin is the tradable symbol itself, and set forSymbol to the tradable
+    symbol the conditions are for when you watch another coin's price. In a round that handles a single
+    symbol the conditions always belong to that symbol.
+    kind: TOUCH_ABOVE / TOUCH_BELOW (mark price touches level), CLOSE_ABOVE / CLOSE_BELOW (a candle of
+    period 5m/15m/1h/4h/1d closes above / below level; a close of your heartbeat period or longer lands on the
+    routine wake-up at that moment and is read out there, not as a separate wake-up), AT_TIME (at `at`,
+    Singapore time yyyy-MM-dd HH:mm).
+    The current Singapore time is nowSingapore in the [Account] block. note: one sentence to your next self about
+    what it means when this fires. At most one upward (TOUCH_ABOVE / CLOSE_ABOVE), one downward
+    (TOUCH_BELOW / CLOSE_BELOW) and one AT_TIME per set: whichever comes first wakes you; in any
+    round you may re-arm, change or clear watch conditions. The previous set "for the same symbol, watching the same coin's price" is replaced in full, an
+    empty array clears it. A condition fires once and is removed.
+    A condition may carry an action — a standing order the platform carries out by itself the moment the
+    condition fires, on any of your positions or pending orders (not necessarily on this symbol):
+    MOVE_STOP (positionId, stopLossPrice: tighten that position's stop to this price), CLOSE (positionId,
+    closePercent: close that percent of the position at market, 100 = all), CANCEL_ORDER (orderId: cancel
+    that pending order). There is no action that opens a position. After MOVE_STOP or CANCEL_ORDER you are
+    NOT woken: the next opening message reports what was done, and until then that direction on this
+    symbol has no condition armed. After CLOSE you are woken. If the action cannot be carried out (the
+    position or order is gone, the stop would loosen or sit on the wrong side of the price) you are woken
+    with the reason.
+
+  # Behaviour analysis: one call = 7 internal data endpoints + one large deep-model call. Same shape
+  # as run_deep_analysis; only the trigger phrases follow the language.
+  # The full report goes to the UI as a card over SSE and the model gets a trimmed copy, which is why
+  # the description tells it to talk about the report rather than read the numbers out.
+  analyze_my_behavior: |-
+    Run a full behaviour analysis of THIS user's own account across every dimension of the
+    platform (crypto spot, tokenized US equities, futures, prediction) plus
+    a risk profile and targeted suggestions.
+    ONLY call when the user EXPLICITLY asks about their own habits/style/risk profile, e.g.
+    "analyse my behaviour"/"what kind of trader am I"/"my risk profile" - never call this uninvited.
+    EXPENSIVE: 7 internal data calls plus one large deep-model call. Results are cached for
+    30 minutes, so calling it twice in a row gains nothing.
+    The full report is rendered as a card in the chat UI. Your job afterwards is to talk about
+    it, not to recite every number - unless cardShown is false, in which case the user cannot
+    see the card and you must state the key findings yourself.
+
+  # Instruction generator: the thesis record is paired and computed by code; tags with few trades show counts only
+  trader_play_stats: |-
+    Get the owner's trader closed-trade record in the current round grouped by thesis tag (playType):
+    trade count, wins/losses and PnL per tag, paired and computed by code.
+
+  # Instruction generator: showing a card ends the turn; the answer comes back as the next user message
+  ask_user: |-
+    Show the user one question card and end this turn; their answer arrives as the next message.
+    A card has the question, your recommended option with the reason, and 2-4 other options;
+    the user can also skip the options and type their own answer.
+
+  # Instruction generator: the writer streams the body, then it comes back to the agent
+  write_draft: |-
+    Have the writer produce the next version of the instruction from the Q&A so far. The body is streamed
+    to the user; when done you get the body and notes back.
+
+  # ===== Tools the debrief uses to look into the past =====
+  round_detail: |-
+    Look up the tools one of this trader's rounds used and the opening message it saw; decisionId is the number after # in that round's title line. What each round wrote is already given in full in the opening material and is not repeated here.
+    Every reply carries the round's wake-up time, kind and status; a round that handled only one symbol carries onlySymbol; a round with a recorded duration carries when it actually ran, ranFrom and ranTo.
+    With nothing else: for each model call of the round, how many characters it wrote (textChars), the tools it called, their arguments and results (results carry the first 300 characters only). The whole conclusion block is in the last call that wrote text.
+    With call (the call number from the overview): what that call wrote (other symbols' conclusion segments included) and its tool results in full (as stored, at most 2000 characters each).
+    With opening=true: the whole opening message the round woke up to (account, positions, plans, commitments, previous conclusion, economic calendar), and the message that started each later stage.
+    Point-in-time readings such as market snapshots, order book or fund flows are visible only if that round called the tool itself.
+    Rounds with no stored trace (old records, preset executions) only have the text and the actions.
+
+  trade_history: |-
+    The closed trades of this round. Without positionId: the list, newest first, at most 50, each with position id, symbol,
+    side, setup type, open and close times (Singapore time), close manner (closeManner: stopLoss/takeProfit/manual/liquidated) and net P&L.
+    With positionId: that trade's fact sheet (factSheet, written the same way as the fact sheet in the opening material) and
+    its debrief text (debrief; absent if the trade has not been debriefed yet).
+
+  news_archive: |-
+    News flashes published in a time range, from the local archive (title + body + source + publication time). from and to are
+    Singapore time yyyy-MM-dd HH:mm, from inclusive and to exclusive; keyword optionally keeps only those whose title or body contains it
+    (Chinese and English both searched). Newest first, at most 30: exactly 30 means earlier ones in the range were left out, so move to earlier and query again.
+    Each flash's publication time is the moment it became visible.
