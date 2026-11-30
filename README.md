@@ -1,24 +1,3 @@
-<div align="center">
-
-<img src="wiib-web/public/logo.png" width="220" alt="WhatIfIBought" />
-
-# wiibpy — WhatIfIBought (Local-First Single-User Python / FastAPI Edition)
-
-> Python 3.13 + FastAPI port of [mamawai/wtfibought](https://github.com/mamawai/wtfibought), streamlined for single-user / local-first use.
->
-> Live simulated trading platform, quantitative strategy/backtest suite, and transparent BYOK LLM trading arena in a unified `uv` Python monorepo — zero login friction, zero cluster bloat, full trading & AI capabilities intact.
-
-![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=flat-square&logo=fastapi&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat-square&logo=postgresql&logoColor=white)
-![Redis](https://img.shields.io/badge/Redis-7-DC382D?style=flat-square&logo=redis&logoColor=white)
-![uv](https://img.shields.io/badge/uv-workspace-DE5FE9?style=flat-square)
-![React 19](https://img.shields.io/badge/React-19.2-61DAFB?style=flat-square&logo=react&logoColor=black)
-
-</div>
-
----
-
 ## Overview / 项目简介
 
 **wiibpy** runs the complete WhatIfIBought trading, quantitative research, and BYOK AI agent stack locally for a single user (`DEFAULT_USER_ID = 1`, `ADMIN_USER_ID = 1`) with no OAuth, password login, invite codes, Redis Sentinel, blue-green handover, or local rate-limiting boilerplate:

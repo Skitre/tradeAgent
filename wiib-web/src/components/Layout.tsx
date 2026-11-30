@@ -6,7 +6,6 @@ import { useUserStore } from '../stores/userStore';
 import { useTheme } from '../hooks/useTheme';
 import { useSystemHealth, type HealthLevel } from '../hooks/useSystemHealth';
 import { NotificationBell } from './NotificationBell';
-import { GitHubLink } from './GitHubLink';
 import { ReleaseButton, ReleaseDialog, ReleaseVersion } from './ReleaseNotes';
 import { useLangToggle } from '../hooks/useLangToggle';
 import { TickerStrip } from './TickerStrip';
@@ -360,9 +359,7 @@ export function Layout({ children }: Props) {
               {langButton}
               {themeButton}
               {user && <NotificationBell />}
-              {/* 更新图标：挨在仓库入口左边 */}
               <ReleaseButton />
-              <GitHubLink iconClassName="ic" />
               {user && <b>{user.username}</b>}
             </div>
 
@@ -370,14 +367,13 @@ export function Layout({ children }: Props) {
             <img className="hmark" src="/logo.png" alt="" aria-hidden="true" />
           </div>
 
-          {/* 手机：logo + 语言 + 主题 + 更新 + 仓库，其余入口在底部 Tab 和「我的」页 */}
+          {/* 手机：logo + 语言 + 主题 + 更新，其余入口在底部 Tab 和「我的」页 */}
           <div className="mtop lg:hidden">
             <Link to="/" className="logo" aria-label={t('header.logoHome')}>WIIB<i>.</i></Link>
             <div className="tools">
               {langButton}
               {themeButton}
               <ReleaseButton />
-              <GitHubLink iconClassName="ic" />
             </div>
           </div>
         </div>
