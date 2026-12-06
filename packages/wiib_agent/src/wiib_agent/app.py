@@ -20,6 +20,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -72,6 +73,7 @@ from wiib_agent.devices import (
     create_replay_coach_router,
 )
 from wiib_agent.devices.protocols import (
+    SGT,
     EndpointConfig,
     KlineBarData,
     KlineClosedEventData,
@@ -1530,6 +1532,7 @@ class AgentRuntime:
     WATCH_TIME_TICK_SEC = 5.0
     NEWS_POLL_SEC = 60.0
     ECON_POLL_SEC = 3600.0
+    WHALE_POLL_SEC = 600.0
     TRADE_EVENT_POLL_MS = 2000
 
     def __init__(
@@ -1934,6 +1937,8 @@ class AgentRuntime:
             asyncio.create_task(self._watch_at_time_loop(), name="agent-watch-at-time"),
             asyncio.create_task(self._news_poll_loop(), name="agent-news-collector"),
             asyncio.create_task(self._econ_poll_loop(), name="agent-econ-calendar"),
+            asyncio.create_task(self._whale_pool_loop(), name="agent-whale-pool"),
+            asyncio.create_task(self._whale_poll_loop(), name="agent-whale-poll"),
             asyncio.create_task(self._monitor_loop(), name="agent-process-monitor"),
         ]
 
@@ -1944,6 +1949,8 @@ class AgentRuntime:
         self.trader_scheduler.close()
         self.review_scheduler.close()
         self.trader_live_hub.close()
+        self.quant_module.whale_pool_task.close()
+        self.quant_module.whale_position_task.close()
         for task in self._bg_tasks:
             task.cancel()
         for task in self._bg_tasks:
@@ -2038,6 +2045,39 @@ class AgentRuntime:
         while self._active:
             await self._safe("econ_calendar", self.quant_module.econ_calendar_collector.collect())
             await asyncio.sleep(self.ECON_POLL_SEC)
+
+    @staticmethod
+    def _seconds_until_sgt(hour: int, minute: int) -> float:
+        now_sgt = datetime.now(SGT)
+        target = now_sgt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target <= now_sgt:
+            target += timedelta(days=1)
+        return max(1.0, (target - now_sgt).total_seconds())
+
+    async def _whale_pool_loop(self) -> None:
+        pool_task = self.quant_module.whale_pool_task
+        if not pool_task.config.enabled:
+            return
+        logger.info("[WhalePool] starting cold-boot pool check")
+        await self._safe("whale_pool_bootstrap", pool_task.bootstrap(cold_start=True))
+        if self._active:
+            logger.info("[WhalePool] cold-boot check finished; triggering initial position poll")
+            await self._safe("whale_position_poll", self.quant_module.whale_position_task.poll())
+        while self._active:
+            wait_sec = self._seconds_until_sgt(pool_task.CRON_HOUR_SGT, pool_task.CRON_MINUTE_SGT)
+            await asyncio.sleep(wait_sec)
+            if not self._active:
+                break
+            logger.info("[WhalePool] starting daily pool refresh")
+            await self._safe("whale_pool_daily", pool_task.daily())
+
+    async def _whale_poll_loop(self) -> None:
+        pos_task = self.quant_module.whale_position_task
+        if not pos_task.config.enabled:
+            return
+        while self._active:
+            await self._safe("whale_position_poll", pos_task.poll())
+            await asyncio.sleep(self.WHALE_POLL_SEC)
 
     async def _monitor_loop(self) -> None:
         while self._active:

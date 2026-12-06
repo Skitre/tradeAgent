@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
@@ -211,6 +212,11 @@ class ProtocolAdapter(ABC):
         self.call_timeout = call_timeout
         self._http_client = http_client
         self._expected_host = urlparse(self.base_url).hostname
+        if self._expected_host and (
+            self._expected_host.lower() == "opencode.ai" or self._expected_host.lower().endswith(".opencode.ai")
+        ):
+            self.headers.setdefault("User-Agent", "wiib-agent/0.1")
+            self.headers.setdefault("x-opencode-session", f"wiib-{uuid.uuid4()}")
 
     def _make_client(self, timeout: float | None = None) -> tuple[httpx.AsyncClient, bool]:
         if self._http_client is not None:
