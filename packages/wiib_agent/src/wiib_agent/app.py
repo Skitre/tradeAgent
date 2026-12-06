@@ -1882,19 +1882,7 @@ class AgentRuntime:
         self._started = False
 
     def _build_trader_system_prompt(self, trader: AiTraderRecord, lang: AgentLang) -> str:
-        base = self.trader_prompt_assembler.template_preview(
-            lang,
-            trader.interval_code,
-            trader.symbols,
-            trader.spec,
-            trader.wake_window,
-        )
-        parts = [base]
-        if trader.memory:
-            parts.append(trader.memory)
-        if trader.custom_prompt:
-            parts.append(trader.custom_prompt)
-        return "\n\n".join(parts)
+        return self.trader_prompt_assembler.assemble(trader, lang)
 
     async def _dispatch_trader_trigger(self, trader_id: int, trigger: Any) -> None:
         await self.trader_scheduler.dispatch(trader_id, trigger)

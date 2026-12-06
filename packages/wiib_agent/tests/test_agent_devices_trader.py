@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from wiib_agent.devices.protocols import (
     SGT,
@@ -55,6 +58,7 @@ from wiib_agent.trader.models import (
     WakeIntervals,
     WakeWindow,
 )
+from wiib_agent.trader.routes import create_trader_router
 from wiib_agent.trader.runner import (
     SingleStageFlow,
     SingleSymbolFlow,
@@ -74,7 +78,7 @@ from wiib_agent.trader.sentinels import (
     VolatilitySentinel,
     WatchSentinel,
 )
-from wiib_agent.trader.service import TraderActionService, TraderService
+from wiib_agent.trader.service import TraderActionService, TraderPromptAssembler, TraderService
 from wiib_agent.trader.store import InMemoryTraderRepository
 from wiib_common.enums import AgentLang
 from wiib_common.schemas import TradeEvent
@@ -958,3 +962,171 @@ async def test_dt_to_ms_iso_plan_reconciliation_trades_and_plan_store_adapter() 
     )
     eth12 = await repo.get_plan_by_position(tid, 1, 12)
     assert eth12 is not None and eth12.status == PLAN_STATUS_CLOSED
+
+
+def _assert_no_unresolved_vars(text: str) -> None:
+    assert not re.search(r"\{\{\w+\}\}", text), f"Unresolved template variable in: {text[:200]}"
+
+
+def test_trader_prompt_assembler_template_preview_and_defaults() -> None:
+    assembler = TraderPromptAssembler()
+
+    zh_default = assembler.default_instructions(AgentLang.ZH)
+    en_default = assembler.default_instructions(AgentLang.EN)
+    assert "【目标】" in zh_default and "【偏好】" in zh_default
+    assert "[Goal]" in en_default and "[Preferences]" in en_default
+
+    spec_single = TraderSpec(
+        leverage_min=5,
+        leverage_max=20,
+        margin_pct_max=Decimal("25.00"),
+        allow_multi_position=False,
+        allow_hedge=False,
+    )
+    spec_multi = TraderSpec(
+        leverage_min=10,
+        leverage_max=50,
+        margin_pct_max=Decimal("10.50"),
+        allow_multi_position=True,
+        allow_hedge=True,
+    )
+
+    for lang in (AgentLang.ZH, AgentLang.EN):
+        preview_all_day = assembler.template_preview(lang, "1h", "BTCUSDT,ETHUSDT", spec_single, None)
+        _assert_no_unresolved_vars(preview_all_day)
+        assert "Interval=" not in preview_all_day
+        assert "5" in preview_all_day and "20" in preview_all_day
+        assert "25%" in preview_all_day and "25.00%" not in preview_all_day
+        assert "[BTCUSDT]" in preview_all_day and "[ETHUSDT]" in preview_all_day
+        if lang == AgentLang.ZH:
+            assert "1h K线收盘" in preview_all_day
+            assert "全账户同时只能有一个仓位" in preview_all_day
+            assert "同一个币不能同时做多做空" in preview_all_day
+            assert "[BTCUSDT]\n判断：" in preview_all_day
+            assert "等待：" in preview_all_day
+            assert "[ETHUSDT]\n判断：…（同上格式）" in preview_all_day
+        else:
+            assert "close of every 1h candle, your regular check-in" in preview_all_day
+            assert "hold only one position at a time" in preview_all_day
+            assert "cannot be long and short the same symbol" in preview_all_day
+            assert "[BTCUSDT]\nJudgement:" in preview_all_day
+            assert "Waiting:" in preview_all_day
+            assert "[ETHUSDT]\nJudgement: ... (same format as above)" in preview_all_day
+
+        preview_win = assembler.template_preview(lang, "4h", "BTCUSDT,ETHUSDT", spec_multi, "09:00-23:00")
+        _assert_no_unresolved_vars(preview_win)
+        assert "09:00-23:00" in preview_win
+        assert "10.5%" in preview_win and "10.50%" not in preview_win
+        if lang == AgentLang.ZH:
+            assert "可同时持有多个仓位" in preview_win
+            assert "允许同一个币多空双开" in preview_win
+        else:
+            assert "hold several positions at once" in preview_win
+            assert "Long and short on the same symbol at the same time is allowed" in preview_win
+
+
+def test_trader_prompt_assembler_five_layer_assemble() -> None:
+    assembler = TraderPromptAssembler()
+    trader = AiTraderRecord(
+        id=1,
+        user_id=1,
+        name="Alpha",
+        llm_endpoint_id=1,
+        symbols="BTCUSDT,ETHUSDT",
+        interval_code="1h",
+        leverage_min=5,
+        leverage_max=15,
+        margin_pct_max=Decimal("20.00"),
+        allow_multi_position=True,
+        allow_hedge=False,
+        wake_window="09:00-23:00",
+        custom_prompt="Follow trend cleanly.",
+        memory="[EXPERIENCE LEDGER]\n#1 rule | trend filter | followed in 3 trades",
+        learned_restriction_hold=True,
+    )
+
+    en_prompt = assembler.assemble(trader, AgentLang.EN)
+    _assert_no_unresolved_vars(en_prompt)
+    layers = [
+        "Tradable symbols: BTCUSDT,ETHUSDT.",
+        "————— Experience ledger",
+        "allows you to use that kind as your reason to stay flat",
+        "[EXPERIENCE LEDGER]",
+        "————— Your owner's trading instructions",
+        "(The section below was written by your owner",
+        "Follow trend cleanly.",
+        "————— Fixed closing format",
+        "[BTCUSDT]\nJudgement:",
+        "[ETHUSDT]\nJudgement: ... (same format as above)",
+        "Output language: English.",
+    ]
+    positions = [en_prompt.index(marker) for marker in layers]
+    assert positions == sorted(positions)
+    assert en_prompt.endswith("Output language: English.")
+
+    # When learned_restriction_hold=False -> ledgerHoldDenied
+    trader.learned_restriction_hold = False
+    zh_prompt_denied = assembler.assemble(trader, AgentLang.ZH)
+    _assert_no_unresolved_vars(zh_prompt_denied)
+    assert "这一类不能单独当作不开仓的理由" in zh_prompt_denied
+    assert "输出语言：中文。" in zh_prompt_denied
+
+    # Empty custom prompt -> customPrompt header + customPromptEmpty (no ownerWritten), plain memory skips hold guidance
+    trader.custom_prompt = "   "
+    trader.memory = "Plain summary note without ledger header."
+    en_plain = assembler.assemble(trader, AgentLang.EN)
+    _assert_no_unresolved_vars(en_plain)
+    assert "————— Your owner's trading instructions" in en_plain
+    assert "(Your owner wrote no instructions:" in en_plain
+    assert "(The section below was written by your owner" not in en_plain
+    assert "allows you to use that kind as your reason to stay flat" not in en_plain
+    assert "cannot by itself be your reason to stay flat" not in en_plain
+
+
+@pytest.mark.asyncio
+async def test_trader_prompt_routes_return_full_template_and_default_instructions() -> None:
+    assembler = TraderPromptAssembler()
+    app = FastAPI()
+    app.include_router(create_trader_router(prompt_assembler=assembler))
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r_tpl = await client.post(
+            "/api/ai/trader/prompt-template",
+            json={
+                "symbols": "BTCUSDT,ETHUSDT",
+                "intervalCode": "1h",
+                "wakeWindow": "09:00-23:00",
+                "spec": {
+                    "leverageMin": 5,
+                    "leverageMax": 20,
+                    "marginPctMax": 25.00,
+                    "allowMultiPosition": False,
+                    "allowHedge": False,
+                },
+            },
+        )
+        assert r_tpl.status_code == 200
+        body_tpl = r_tpl.json()
+        assert body_tpl["code"] == 0
+        expected_tpl = assembler.template_preview(
+            AgentLang.ZH,
+            "1h",
+            "BTCUSDT,ETHUSDT",
+            TraderSpec(
+                leverage_min=5,
+                leverage_max=20,
+                margin_pct_max=Decimal("25.00"),
+                allow_multi_position=False,
+                allow_hedge=False,
+            ),
+            "09:00-23:00",
+        )
+        assert body_tpl["data"] == expected_tpl
+        assert "Interval=" not in body_tpl["data"]
+
+        r_def = await client.get("/api/ai/trader/default-instructions")
+        assert r_def.status_code == 200
+        body_def = r_def.json()
+        assert body_def["code"] == 0
+        assert body_def["data"] == assembler.default_instructions(AgentLang.ZH)

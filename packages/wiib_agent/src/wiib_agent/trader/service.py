@@ -65,7 +65,7 @@ from wiib_agent.trader.models import (
     WakeIntervals,
     WakeWindow,
 )
-from wiib_agent.trader.runner import TraderScheduler
+from wiib_agent.trader.runner import MAX_MODEL_CALLS, TraderScheduler
 from wiib_agent.trader.store import TraderRepository
 from wiib_common.enums import AgentLang
 from wiib_common.i18n import MessageCatalog, RequestLang, get_message_catalog
@@ -104,14 +104,73 @@ class DebriefRunnerHookProtocol(Protocol):
     def is_running_position(self, trader_id: int, position_id: int) -> bool: ...
 
 
+def _plain_decimal(value: Decimal) -> str:
+    """Format a Decimal without trailing zeros or scientific notation, like Java BigDecimal.toPlainString()."""
+    if value == 0:
+        return "0"
+    return format(value.normalize(), "f")
+
+
+def _parse_symbol_list(raw: str | None) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    seen: list[str] = []
+    for part in raw.split(","):
+        sym = part.strip().upper()
+        if sym and sym not in seen:
+            seen.append(sym)
+    return seen
+
+
 class TraderPromptAssembler:
-    """Assembles platform system template previews and default trading instructions."""
+    """Assembles platform system prompt templates, previews, default instructions, and 5-layer wake prompts."""
 
     def __init__(self, prompts: PromptCatalogProtocol | None = None) -> None:
         self._prompts = prompts or get_default_prompt_catalog()
 
     def default_instructions(self, lang: AgentLang) -> str:
         return self._prompts.get(lang, "trader.label.defaultInstructions")
+
+    def platform_template(
+        self,
+        lang: AgentLang,
+        interval_code: str,
+        symbols: str,
+        spec: TraderSpec,
+        wake_window_text: str | None,
+    ) -> str:
+        """Render the core platform system prompt (without closing format or owner layers)."""
+        return self._prompts.get(
+            lang,
+            "trader.template",
+            {
+                "symbols": symbols,
+                "rhythm": self._rhythm_text(lang, interval_code, wake_window_text),
+                "maxCalls": MAX_MODEL_CALLS,
+                "leverageMin": spec.leverage_min,
+                "leverageMax": spec.leverage_max,
+                "marginPctMax": _plain_decimal(spec.margin_pct_max),
+                "positionRule": self._position_rule(lang, spec),
+                "hedgeRule": self._hedge_rule(lang, spec),
+                "mark": self._prompts.get(lang, "trader.mark.conclusion"),
+            },
+        )
+
+    def closing_format(self, lang: AgentLang, symbols: str) -> str:
+        """Render the fixed closing-format block with a full skeleton for the first symbol and headers for the rest."""
+        symbol_list = _parse_symbol_list(symbols)
+        skeleton_blocks: list[str] = []
+        for idx, sym in enumerate(symbol_list):
+            section_key = "trader.label.closingSection" if idx == 0 else "trader.label.closingSectionMore"
+            skeleton_blocks.append(self._prompts.get(lang, section_key, {"symbol": sym}))
+        return self._prompts.get(
+            lang,
+            "trader.label.closingFormat",
+            {
+                "mark": self._prompts.get(lang, "trader.mark.conclusion"),
+                "skeleton": "\n".join(skeleton_blocks),
+            },
+        )
 
     def template_preview(
         self,
@@ -121,26 +180,64 @@ class TraderPromptAssembler:
         spec: TraderSpec,
         wake_window_text: str | None,
     ) -> str:
-        tpl = self._prompts.find(
-            lang,
-            "trader.system",
-            {
-                "interval": interval_code,
-                "symbols": symbols,
-                "levMin": spec.leverage_min,
-                "levMax": spec.leverage_max,
-                "marginMax": str(spec.margin_pct_max),
-                "wakeWindow": wake_window_text or "24/7",
-            },
-        )
-        if tpl:
-            return tpl
-        return (
-            f"Interval={interval_code} Symbols={symbols} "
-            f"Leverage={spec.leverage_min}-{spec.leverage_max}x MarginMax={spec.margin_pct_max}% "
-            f"MultiPos={spec.allow_multi_position} Hedge={spec.allow_hedge} "
-            f"WakeWindow={wake_window_text or '24/7'}"
-        )
+        """Render the full platform template preview shown in Agent settings."""
+        platform = self.platform_template(lang, interval_code, symbols, spec, wake_window_text)
+        closing = self.closing_format(lang, symbols)
+        return f"{platform}\n\n{closing}"
+
+    def assemble(self, trader: AiTraderRecord, lang: AgentLang) -> str:
+        """Assemble the full 5-layer system prompt for a live trader wake-up."""
+        layers: list[str] = [
+            self.platform_template(
+                lang,
+                trader.interval_code,
+                trader.symbols,
+                trader.spec,
+                trader.wake_window,
+            )
+        ]
+
+        if trader.memory and trader.memory.strip():
+            mem_parts = [self._prompts.get(lang, "trader.label.memory")]
+            if self._is_rendered_ledger(trader.memory):
+                hold_key = (
+                    "trader.label.ledgerHoldAllowed"
+                    if trader.learned_restriction_hold
+                    else "trader.label.ledgerHoldDenied"
+                )
+                mem_parts.append(self._prompts.get(lang, hold_key))
+            mem_parts.append(trader.memory.strip())
+            layers.append("\n".join(mem_parts))
+
+        custom_header = self._prompts.get(lang, "trader.label.customPrompt")
+        if trader.custom_prompt and trader.custom_prompt.strip():
+            owner_written = self._prompts.get(lang, "trader.label.ownerWritten")
+            layers.append(f"{custom_header}\n{owner_written}\n{trader.custom_prompt.strip()}")
+        else:
+            empty_note = self._prompts.get(lang, "trader.label.customPromptEmpty")
+            layers.append(f"{custom_header}\n{empty_note}")
+
+        layers.append(self.closing_format(lang, trader.symbols))
+        layers.append(self._prompts.get(lang, "trader.label.outputLanguage"))
+        return "\n\n".join(layers)
+
+    def _rhythm_text(self, lang: AgentLang, interval_code: str, wake_window_text: str | None) -> str:
+        window = wake_window_text.strip() if wake_window_text else ""
+        if window:
+            return self._prompts.get(lang, "trader.rhythm.window", {"interval": interval_code, "window": window})
+        return self._prompts.get(lang, "trader.rhythm.allDay", {"interval": interval_code})
+
+    def _position_rule(self, lang: AgentLang, spec: TraderSpec) -> str:
+        key = "trader.positionRule.multi" if spec.allow_multi_position else "trader.positionRule.single"
+        return self._prompts.get(lang, key)
+
+    def _hedge_rule(self, lang: AgentLang, spec: TraderSpec) -> str:
+        key = "trader.hedgeRule.allow" if spec.allow_hedge else "trader.hedgeRule.deny"
+        return self._prompts.get(lang, key)
+
+    def _is_rendered_ledger(self, memory: str) -> bool:
+        trimmed = memory.lstrip()
+        return any(trimmed.startswith(self._prompts.get(lang, "trader.label.ledgerTitle")) for lang in AgentLang)
 
 
 class TraderService:
@@ -592,14 +689,7 @@ class TraderService:
 
     @staticmethod
     def _parse_symbols(raw: str | None) -> list[str]:
-        if not raw or not raw.strip():
-            return []
-        seen: list[str] = []
-        for part in raw.split(","):
-            s = part.strip().upper()
-            if s and s not in seen:
-                seen.append(s)
-        return seen
+        return _parse_symbol_list(raw)
 
     @staticmethod
     def _name_taken(mine: Sequence[AiTraderRecord], name: str, self_id: int | None) -> bool:
