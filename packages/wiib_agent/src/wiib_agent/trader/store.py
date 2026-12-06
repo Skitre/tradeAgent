@@ -112,6 +112,7 @@ class TraderRepository(Protocol):
     async def insert_watch(self, watch: AiTraderWatchRecord) -> int: ...
     async def get_watch(self, watch_id: int) -> AiTraderWatchRecord | None: ...
     async def list_armed_watches(self, trader_id: int | None = None, round_no: int | None = None) -> list[AiTraderWatchRecord]: ...
+    async def list_fired_unreported_watches(self, trader_id: int, round_no: int) -> list[AiTraderWatchRecord]: ...
     async def list_watches_in_window(
         self, trader_id: int, round_no: int, from_ms: int, to_ms: int
     ) -> list[AiTraderWatchRecord]: ...
@@ -507,6 +508,19 @@ class InMemoryTraderRepository:
                 and (round_no is None or w.round_no == round_no)
             ),
             key=lambda w: w.id,
+        )
+
+    async def list_fired_unreported_watches(self, trader_id: int, round_no: int) -> list[AiTraderWatchRecord]:
+        return sorted(
+            (
+                w
+                for w in self.watches.values()
+                if w.trader_id == trader_id
+                and w.round_no == round_no
+                and w.status == WATCH_STATUS_FIRED
+                and w.woke_at is None
+            ),
+            key=lambda w: (w.fired_at or 0, w.id),
         )
 
     async def list_watches_in_window(
@@ -1335,6 +1349,18 @@ class PgTraderRepository:
         rows = await self._db.fetch(
             f"SELECT * FROM ai_trader_watch WHERE {' AND '.join(conds)} ORDER BY id ASC",
             *args,
+        )
+        return [self._row_to_watch(r) for r in rows]
+
+    async def list_fired_unreported_watches(self, trader_id: int, round_no: int) -> list[AiTraderWatchRecord]:
+        rows = await self._db.fetch(
+            """
+            SELECT * FROM ai_trader_watch
+             WHERE trader_id = $1 AND round_no = $2 AND status = 'FIRED' AND woke_at IS NULL
+             ORDER BY fired_at ASC, id ASC
+            """,
+            trader_id,
+            round_no,
         )
         return [self._row_to_watch(r) for r in rows]
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -516,3 +517,24 @@ class ExperiencePinRequest(CamelModel):
 
 class ExperienceRetireRequest(CamelModel):
     reason: str | None = None
+
+
+def infer_close_manner(position: Mapping[str, Any]) -> str:
+    """Language-independent close manner code: takeProfit | stopLoss | manual | liquidated | UNKNOWN."""
+    status = str(position.get("status", "")).upper()
+    reason = str(
+        position.get("closedBy")
+        or position.get("closed_by")
+        or position.get("closeReason")
+        or position.get("close_reason")
+        or ""
+    ).upper()
+    if status == "LIQUIDATED" or "LIQUIDAT" in reason:
+        return "liquidated"
+    if "STOP_LOSS" in reason or reason == "SL":
+        return "stopLoss"
+    if "TAKE_PROFIT" in reason or reason == "TP":
+        return "takeProfit"
+    if status == "CLOSED":
+        return "manual"
+    return "UNKNOWN"

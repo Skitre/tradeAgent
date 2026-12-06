@@ -64,6 +64,7 @@ from wiib_agent.trader.models import (
     TraderWatchView,
     WakeIntervals,
     WakeWindow,
+    infer_close_manner,
 )
 from wiib_agent.trader.runner import MAX_MODEL_CALLS, TraderScheduler
 from wiib_agent.trader.store import TraderRepository
@@ -130,6 +131,35 @@ class TraderPromptAssembler:
 
     def default_instructions(self, lang: AgentLang) -> str:
         return self._prompts.get(lang, "trader.label.defaultInstructions")
+
+    def format_owner_note(self, trader: AiTraderRecord, lang: AgentLang) -> tuple[str, str | None]:
+        """Render the owner note block appended to the wake-up opening, returning `(block, raw_note)`."""
+        note = trader.owner_note
+        if not note or not note.strip():
+            return "", None
+        raw = trader.owner_note_rounds
+        rounds = raw if (raw is not None and raw > 0) else 1
+        left = rounds - 1
+        rounds_text = (
+            self._prompts.get(lang, "trader.label.ownerNoteOnce")
+            if left == 0
+            else self._prompts.get(lang, "trader.label.ownerNoteMore", {"left": left})
+        )
+        block = (
+            "\n"
+            + self._prompts.get(lang, "trader.label.ownerNote", {"rounds": rounds_text})
+            + "\n"
+            + self._prompts.get(lang, "trader.label.ownerWritten")
+            + "\n"
+            + note
+            + "\n"
+            + self._prompts.get(
+                lang,
+                "trader.label.ownerNoteFooter",
+                {"mark": self._prompts.get(lang, "trader.mark.conclusion")},
+            )
+        )
+        return block, note
 
     def platform_template(
         self,
@@ -903,28 +933,7 @@ class TraderActionService:
         )
 
 
-def infer_close_manner(position: dict[str, Any]) -> str:
-    """Language-independent close manner code: takeProfit | stopLoss | manual | liquidated | UNKNOWN."""
-    status = str(position.get("status", "")).upper()
-    reason = str(
-        position.get("closedBy")
-        or position.get("closed_by")
-        or position.get("closeReason")
-        or position.get("close_reason")
-        or ""
-    ).upper()
-    if status == "LIQUIDATED" or "LIQUIDAT" in reason:
-        return "liquidated"
-    if "STOP_LOSS" in reason or reason == "SL":
-        return "stopLoss"
-    if "TAKE_PROFIT" in reason or reason == "TP":
-        return "takeProfit"
-    if status == "CLOSED":
-        return "manual"
-    return "UNKNOWN"
-
-
-async def reconcile_trader_plans(
+async def reconcile_trader_plans_with_events(
     repo: TraderRepository,
     sim_client: SimTradeClientProtocol,
     trader: AiTraderRecord,
@@ -932,16 +941,11 @@ async def reconcile_trader_plans(
     open_positions: Sequence[dict[str, Any]] | None = None,
     closed_positions: Sequence[dict[str, Any]] | None = None,
     pending_orders: Sequence[dict[str, Any]] | None = None,
-) -> list[AiTraderPlanRecord]:
-    """Keep `ai_trader_plan` LIVE/CLOSED status and `position_id` in sync with `wiib-sim` positions.
-
-    1. Links `LIVE` plans created via pure limit orders (`position_id is None`) once filled.
-    2. Marks `LIVE` plans as `CLOSED` with `closed_wake_time` once their position is closed.
-    3. Closes orphaned limit-only plans whose pending orders were cancelled/expired without filling.
-    """
+) -> tuple[list[AiTraderPlanRecord], list[dict[str, Any]]]:
+    """Reconcile `ai_trader_plan` with `wiib-sim` and emit structured lifecycle events."""
     live_plans = await repo.list_plans(trader.id, trader.round_no, status=PLAN_STATUS_LIVE)
     if not live_plans or trader.sim_user_id is None:
-        return live_plans
+        return live_plans, []
 
     open_list = (
         list(open_positions)
@@ -976,6 +980,7 @@ async def reconcile_trader_plans(
             pending_groups.add(str(gid))
 
     remaining_live: list[AiTraderPlanRecord] = []
+    events: list[dict[str, Any]] = []
     for plan in live_plans:
         sym = plan.symbol.upper()
         side = plan.side.upper()
@@ -998,6 +1003,7 @@ async def reconcile_trader_plans(
                 plan.position_id = pid
                 claimed_pos_ids.add(pid)
                 remaining_live.append(plan)
+                events.append({"type": "FILLED", "plan": plan})
                 continue
 
             closed_matches = [
@@ -1019,6 +1025,7 @@ async def reconcile_trader_plans(
                 plan.status = PLAN_STATUS_CLOSED
                 plan.closed_wake_time = close_ms
                 claimed_pos_ids.add(pid)
+                events.append({"type": "CLOSED", "plan": plan, "position": chosen})
                 continue
 
             has_pending = (sym, side) in pending_keys or (
@@ -1029,6 +1036,7 @@ async def reconcile_trader_plans(
                 await repo.close_plan(plan.id, close_ms)
                 plan.status = PLAN_STATUS_CLOSED
                 plan.closed_wake_time = close_ms
+                events.append({"type": "CANCELLED", "plan": plan})
                 continue
 
             remaining_live.append(plan)
@@ -1044,11 +1052,33 @@ async def reconcile_trader_plans(
             await repo.close_plan(plan.id, close_ms, position_id=plan.position_id)
             plan.status = PLAN_STATUS_CLOSED
             plan.closed_wake_time = close_ms
+            events.append({"type": "CLOSED", "plan": plan, "position": closed_pos})
             continue
 
         remaining_live.append(plan)
 
-    return remaining_live
+    return remaining_live, events
+
+
+async def reconcile_trader_plans(
+    repo: TraderRepository,
+    sim_client: SimTradeClientProtocol,
+    trader: AiTraderRecord,
+    *,
+    open_positions: Sequence[dict[str, Any]] | None = None,
+    closed_positions: Sequence[dict[str, Any]] | None = None,
+    pending_orders: Sequence[dict[str, Any]] | None = None,
+) -> list[AiTraderPlanRecord]:
+    """Keep `ai_trader_plan` LIVE/CLOSED status and `position_id` in sync with `wiib-sim` positions."""
+    live, _ = await reconcile_trader_plans_with_events(
+        repo,
+        sim_client,
+        trader,
+        open_positions=open_positions,
+        closed_positions=closed_positions,
+        pending_orders=pending_orders,
+    )
+    return live
 
 
 def _find_close_decision(

@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -50,6 +50,7 @@ from wiib_agent.trader.models import (
     WATCH_STATUS_FIRED,
     WATCH_TOUCH_ABOVE,
     WATCH_TOUCH_BELOW,
+    AiTraderDecisionRecord,
     AiTraderPlanRecord,
     AiTraderRecord,
     AiTraderWatchRecord,
@@ -162,6 +163,7 @@ class FakeLlmClient:
         self._tools = list(tools)
         self._fp = fingerprint
         self.calls_made = 0
+        self.seen_messages: list[list[LlmMessage]] = []
 
     @property
     def fingerprint(self) -> str:
@@ -187,6 +189,7 @@ class FakeLlmClient:
         cancel_event: asyncio.Event | None = None,
     ) -> LlmResponse:
         self.calls_made += 1
+        self.seen_messages.append(list(messages))
         item = self._responses.pop(0) if self._responses else LlmResponse(text="OK [BTCUSDT] Hold")
         if isinstance(item, Exception):
             raise item
@@ -567,7 +570,8 @@ async def test_wake_flows_runner_bustout_auth_pause_and_live_hub_demux() -> None
         web_search=False,
     )
     assert isinstance(f2, TwoStageFlow)
-    assert f2.opening_allowed("BTCUSDT") is False
+    # Upstream Java TwoStage allows acting on commitments in Stage 1 (no opening lock)
+    assert f2.opening_allowed("BTCUSDT") is True
     assert f2.next_stage(budget_exhausted=False, account_snapshot=lambda: "") is not None
     assert f2.opening_allowed("BTCUSDT") is True
 
@@ -1130,3 +1134,496 @@ async def test_trader_prompt_routes_return_full_template_and_default_instruction
         body_def = r_def.json()
         assert body_def["code"] == 0
         assert body_def["data"] == assembler.default_instructions(AgentLang.ZH)
+
+
+def test_wake_account_state_and_decision_text() -> None:
+    from wiib_agent.devices.protocols import get_default_prompt_catalog
+    from wiib_agent.trader.wake_context import DecisionText, MarketWindow, WakeAccountState
+
+    prompts = get_default_prompt_catalog()
+    wake_time = 1_700_003_600_000
+    opened_ms = wake_time - 3_600_000 * 5  # 5 hours ago
+
+    plan_btc = AiTraderPlanRecord(
+        id=1,
+        trader_id=1,
+        round_no=1,
+        symbol="BTCUSDT",
+        side="LONG",
+        play_type="BREAKOUT",
+        signals_used="1h range break",
+        invalidation_condition="close < 58000",
+        entry_price=Decimal("60000"),
+        stop_loss_price=Decimal("58000"),
+        take_profits_json=json.dumps([{"price": 64000, "closePercent": 50}]),
+        revisions_json=json.dumps([{"time": opened_ms + 3_600_000, "type": "MOVE_STOP", "reason": "lock"}]),
+        entries_json=json.dumps([{"limitPrice": 60000, "quantity": 0.5, "status": "FILLED", "add": False}]),
+        opened_wake_time=opened_ms,
+        position_id=11,
+    )
+    plan_eth = AiTraderPlanRecord(
+        id=2,
+        trader_id=1,
+        round_no=1,
+        symbol="ETHUSDT",
+        side="SHORT",
+        play_type="PULLBACK",
+        invalidation_condition="close > 3200",
+        entries_json=json.dumps([{"limitPrice": 3100, "quantity": 2.0, "status": "PENDING", "add": False}]),
+        opened_wake_time=opened_ms,
+        stale=False,
+    )
+
+    positions = [
+        {
+            "id": 11,
+            "symbol": "BTCUSDT",
+            "side": "LONG",
+            "quantity": 0.5,
+            "leverage": 10,
+            "entryPrice": 60000,
+            "markPrice": 62000,
+            "liquidationPrice": 54500,
+            "unrealizedPnl": 1000,
+            "stopLosses": [{"price": 59000, "quantity": 0.5}],
+            "takeProfits": [{"price": 64000, "quantity": 0.25}],
+            "createdAt": opened_ms,
+        }
+    ]
+    pending = [
+        {
+            "orderId": 201,
+            "symbol": "ETHUSDT",
+            "orderSide": "OPEN_SHORT",
+            "quantity": 2.0,
+            "limitPrice": 3100,
+            "leverage": 5,
+            "stopLosses": [{"price": 3200, "quantity": 2.0}],
+            "takeProfits": [],
+            "createdAt": opened_ms,
+        }
+    ]
+    paths = {
+        11: MarketWindow(
+            from_ms=wake_time - 300_000 * 6,
+            to_ms=wake_time,
+            open=Decimal("60500"),
+            high=Decimal("62300"),
+            high_at=wake_time - 600_000,
+            low=Decimal("60100"),
+            low_at=wake_time - 1_500_000,
+            close=Decimal("62000"),
+            change_pct=Decimal("2.48"),
+        )
+    }
+    raw_json = WakeAccountState.account_state_json(
+        prompts,
+        AgentLang.EN,
+        lambda _s: True,
+        Decimal("10000"),
+        positions,
+        pending,
+        [plan_btc, plan_eth],
+        wake_time,
+        paths,
+    )
+    state = json.loads(raw_json)
+    assert state["equity"] == 10000.0
+    assert re.match(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", state["nowSingapore"])
+    assert state["lossAtAllStopsPctOfEquity"] == 5.0
+    assert state["lossIfPendingFillPctOfEquity"] == 2.0
+    pos_out = state["positions"][0]
+    assert pos_out["unrealizedR"] == 1.0
+    assert pos_out["stopDistancePct"] == 4.84
+    assert pos_out["lossAtStopPctOfEquity"] == 5.0
+    assert pos_out["sinceLastWake"]["changePct"] == 2.48
+    assert pos_out["plan"]["heldFor"] == "5 hours"
+    assert pos_out["plan"]["targets"] == [{"price": 64000, "closePercent": 50}]
+    assert re.match(r"\d{2}-\d{2} \d{2}:\d{2}", pos_out["plan"]["revisions"][0]["time"])
+    ord_out = state["pendingOrders"][0]
+    assert ord_out["lossAtStopPctOfEquity"] == 2.0
+    assert ord_out["plan"]["pendingFor"] == "5 hours"
+
+    # DecisionText bilingual & stale segment filtering
+    dt = DecisionText(prompts)
+    en_reasoning = (
+        "Analysis text\n"
+        "[ROUND CONCLUSION]\n"
+        "Overall: cautious #12\n"
+        "[BTCUSDT]\n"
+        "Judgement: ok\n"
+        "Action: HOLD\n"
+        "Waiting: none\n"
+        "[ETHUSDT]\n"
+        "Judgement: short #15\n"
+        "Action: HOLD\n"
+        "Waiting: 3100\n"
+    )
+    c = dt.locate_conclusion(en_reasoning, AgentLang.ZH)
+    assert c is not None and c.lang == AgentLang.EN
+    segs = DecisionText.split_segments(c.body(en_reasoning))
+    assert [s.symbol for s in segs] == ["BTCUSDT", "ETHUSDT"]
+    assert DecisionText.intro(c.body(en_reasoning)) == "Overall: cautious #12"
+    assert DecisionText.ledger_refs(dt.conclusion_block(en_reasoning) or "") == {12, 15}
+
+    stale_plan = AiTraderPlanRecord(
+        id=9,
+        trader_id=1,
+        round_no=1,
+        symbol="ETHUSDT",
+        side="SHORT",
+        opened_wake_time=wake_time,
+        closed_wake_time=wake_time + 60_000,
+        stale=True,
+        position_id=77,
+    )
+    dec = AiTraderDecisionRecord(
+        wake_time=wake_time,
+        reasoning=en_reasoning,
+        actions_json=json.dumps(
+            [
+                {"tool": "klines", "args": {"symbol": "ETHUSDT"}},
+                {"tool": "open_position", "args": {"symbol": "ETHUSDT", "side": "SHORT"}},
+                {"tool": "close_position", "args": {"positionId": 77}},
+            ]
+        ),
+    )
+    scrubbed = dt.stale_filtered(dec, [stale_plan])
+    assert scrubbed is not None
+    assert "[BTCUSDT]" in scrubbed and "[ETHUSDT]" not in scrubbed
+    assert DecisionText.stale_filtered_tool_names(dec, [stale_plan]) == ["klines"]
+
+
+def test_trigger_text_watch_text_and_wake_flows() -> None:
+    from wiib_agent.devices.protocols import get_default_prompt_catalog
+    from wiib_agent.trader.sentinels import AlertTrigger, EquityDropTrigger, EventTrigger, WatchTrigger
+    from wiib_agent.trader.wake_context import TriggerText
+
+    prompts = get_default_prompt_catalog()
+    tt = TriggerText(prompts)
+    trader = AiTraderRecord(
+        id=1, user_id=1, name="Bot", symbols="BTCUSDT,ETHUSDT", interval_code="1h", wake_window="09:00-23:00"
+    )
+    t_now = 1_700_000_900_000
+    w = AiTraderWatchRecord(
+        id=5,
+        trader_id=1,
+        round_no=1,
+        symbol="BTCUSDT",
+        for_symbol="ETHUSDT",
+        kind=WATCH_TOUCH_ABOVE,
+        level=Decimal("65000.00"),
+        note="Breakout",
+        action_ok=True,
+        action_result="moved stop",
+    )
+    triggers = [
+        AlertTrigger(symbol="ETHUSDT", amplitude_pct=Decimal("1.50"), price=Decimal("3100.00"), direction="UP", fired_at=t_now),
+        WatchTrigger(watch=w, price=Decimal("65100.00"), fired_at=t_now),
+        EventTrigger(
+            event=TradeEvent(
+                type=TradeEvent.LIMIT_FILLED,
+                user_id=1,
+                position_id=88,
+                symbol="ETHUSDT",
+                side="LONG",
+                quantity=Decimal("2.0"),
+                price=Decimal("3050.00"),
+                at=t_now,
+            )
+        ),
+        EquityDropTrigger(
+            peak=Decimal("12000"),
+            peak_at=t_now - 3_600_000,
+            equity=Decimal("10800"),
+            drop_pct=Decimal("10.00"),
+            threshold_pct=Decimal("10.00"),
+            fired_at=t_now,
+        ),
+    ]
+    head_en = tt.head(trader, triggers, t_now, t_now - 1_800_000, "ETHUSDT", AgentLang.EN)
+    _assert_no_unresolved_vars(head_en)
+    assert "4 things happened in a row" in head_en
+    assert "(set for ETHUSDT)" in head_en
+    assert "standing order carried out by the platform: moved stop" in head_en
+    assert tt.questions(triggers, AgentLang.EN).count("?") >= 3
+    interject_en = tt.interjection(triggers[1], '{"equity":10800}', unlocked=True, lang=AgentLang.EN)
+    _assert_no_unresolved_vars(interject_en)
+    assert "ETHUSDT now" in interject_en
+    assert "without waiting for the trading part" in interject_en
+    assert "new 1h candle closed" in tt.routine_due(trader, t_now, AgentLang.EN)
+    assert "equity drawdown alert fired" in tt.missed_equity_drop(triggers[3], AgentLang.EN)  # type: ignore[arg-type]
+
+    # Sleep notice on 23:00 SGT boundary (last bar in 09:00-23:00)
+    last_bar_2300 = int(datetime(2026, 6, 1, 23, 0, tzinfo=SGT).timestamp() * 1000)
+    brief = WakeBrief(
+        trader=trader,
+        scope=WakeScope.book(trader),
+        lang=AgentLang.EN,
+        wake_time=last_bar_2300,
+        snapshot_text="- BTCUSDT mark price 62000\n",
+        busy_note="Right now another round is handling ETHUSDT only.\n",
+    )
+    flows = WakeFlows(prompts, clock_ms=lambda: last_bar_2300 + 5_000)
+    single_open = flows.choose(brief, web_search=False).opening()
+    _assert_no_unresolved_vars(single_open)
+    assert "end with the 06-01 23:00 candle" in single_open
+    assert "06-02 09:00" in single_open
+    assert "another round is handling ETHUSDT" in single_open
+
+
+@pytest.mark.asyncio
+async def test_play_stats_econ_calendar_and_runner_full_openings() -> None:
+    from dataclasses import dataclass
+
+    from wiib_agent.devices.protocols import get_default_prompt_catalog
+    from wiib_agent.trader.sentinels import AlertTrigger
+    from wiib_agent.trader.wake_context import EconCalendarAssembler, PlayStatsAssembler
+
+    prompts = get_default_prompt_catalog()
+    future_dt = (datetime.now(SGT) + timedelta(days=2)).replace(hour=23, minute=0, second=0, microsecond=0)
+    now_t = int(future_dt.timestamp() * 1000)
+    last_bar_label = future_dt.strftime("%m-%d %H:%M")
+
+    # 1. PlayStatsAssembler (>=5 sample threshold & stale filtering after pairing)
+    plans = [
+        AiTraderPlanRecord(
+            id=i,
+            trader_id=1,
+            round_no=1,
+            symbol="BTCUSDT",
+            side="LONG",
+            play_type="BREAKOUT",
+            entries_json=json.dumps([{"limitPrice": None, "quantity": 1, "add": False}]),
+            position_id=i,
+            stale=(i == 6),
+        )
+        for i in range(1, 7)
+    ]
+    closed = [
+        {
+            "id": i,
+            "symbol": "BTCUSDT",
+            "side": "LONG",
+            "closedPnl": -1000 if i == 6 else 100,
+            "updatedAt": now_t - i * 60_000,
+        }
+        for i in range(1, 7)
+    ]
+    stats = PlayStatsAssembler(prompts).assemble(closed, plans, AgentLang.EN)
+    assert stats is not None
+    _assert_no_unresolved_vars(stats)
+    assert "5 trades, 5W 0L, total PnL +500.00 USDT" in stats  # stale i=6 excluded
+
+    # 2. EconCalendarAssembler (justPublished actualPending, published, upcoming, US filter)
+    @dataclass
+    class _CalRow:
+        event_time: int
+        country: str
+        title: str
+        actual: str | None
+        forecast: str | None
+        previous: str | None
+
+    class _FakeEconRepo:
+        async def select_window(self, _f: int, _t: int) -> list[_CalRow]:
+            return [
+                _CalRow(now_t - 600_000, "US", "ISM PMI", None, "50.5", "50.1"),
+                _CalRow(now_t - 7_200_000, "US", "Initial Claims", "210K", "215K", "212K"),
+                _CalRow(now_t + 1_800_000, "US", "FOMC Minutes", None, None, None),
+                _CalRow(now_t - 300_000, "EU", "ECB Rate", "3.0%", "3.0%", "3.25%"),
+            ]
+
+    cal_text = await EconCalendarAssembler(_FakeEconRepo(), prompts).assemble(now_t, now_t - 3_600_000, AgentLang.EN)
+    assert cal_text is not None
+    assert "ISM PMI actual:pending" in cal_text
+    assert "Initial Claims actual:210K" in cal_text
+    assert "FOMC Minutes" in cal_text
+    assert "ECB Rate" not in cal_text
+
+    # 3. End-to-end TraderWakeupRunner full whole-book & single-symbol openings
+    class _FullSim(FakeSimClient):
+        async def get_balance_detail(self, sim_user_id: int) -> dict[str, Any]:
+            return {"equity": 10000.0, "available": 8200.0}
+
+    class _FullMarket:
+        async def load_klines(self, symbol: str, interval: str, start_ms: int, end_ms: int) -> list[KlineBarData]:
+            return [
+                KlineBarData(
+                    symbol=symbol,
+                    interval=interval,
+                    open_time=start_ms,
+                    close_time=start_ms + 300_000,
+                    open=Decimal("60000"),
+                    high=Decimal("61500"),
+                    low=Decimal("59800"),
+                    close=Decimal("61000"),
+                    volume=Decimal("10"),
+                )
+            ]
+
+        async def premium_index(self, symbol: str) -> dict[str, Any]:
+            return {"symbol": symbol, "markPrice": "61000" if symbol == "BTCUSDT" else "3100", "lastFundingRate": "0.0001"}
+
+        async def snapshot(self) -> list[dict[str, Any]]:
+            return [{"symbol": "NQ=F", "price": 20500, "changePct1d": 0.45, "timeMs": now_t}]
+
+    repo = InMemoryTraderRepository()
+    sim = _FullSim()
+    hub = TraderLiveHub()
+    llm_factory = FakeLlmClient([], fingerprint="fp-open")
+    captured_clients: list[FakeLlmClient] = []
+
+    class _CapFactory:
+        async def resolve_endpoint(self, user_id: int, **kwargs: Any) -> EndpointConfig:
+            return EndpointConfig(id=1, user_id=user_id, name="Ep", model="m1", is_default=True)
+
+        async def build_client(self, user_id: int, **kwargs: Any) -> FakeLlmClient:
+            c = FakeLlmClient(
+                [
+                    LlmResponse(text="Part 1 done."),
+                    LlmResponse(text="[ROUND CONCLUSION]\n[BTCUSDT]\nJudgement: up\nAction: HOLD\nWaiting: none"),
+                ]
+            )
+            captured_clients.append(c)
+            return c
+
+        async def test_connection(self, endpoint: EndpointConfig) -> str | None:
+            return None
+
+    _ = llm_factory  # silence unused local
+    trader = AiTraderRecord(
+        user_id=1,
+        name="FullBot",
+        status=STATUS_RUNNING,
+        symbols="BTCUSDT,ETHUSDT",
+        interval_code="1h",
+        wake_window="09:00-23:00",
+        sim_user_id=701,
+        owner_note="Check BTC breakout",
+        owner_note_rounds=1,
+    )
+    tid = await repo.insert_trader(trader)
+    sim.equities[701] = Decimal("10000")
+    sim.positions[701] = [
+        {
+            "id": 31,
+            "symbol": "ETHUSDT",
+            "side": "LONG",
+            "quantity": 1,
+            "leverage": 5,
+            "entryPrice": 3000,
+            "markPrice": 3100,
+            "liquidationPrice": 2400,
+            "unrealizedPnl": 100,
+            "stopLosses": [{"price": 2900, "quantity": 1}],
+            "createdAt": now_t - 7_200_000,
+        }
+    ]
+    await repo.insert_plan(
+        AiTraderPlanRecord(
+            trader_id=tid,
+            round_no=1,
+            symbol="ETHUSDT",
+            side="LONG",
+            play_type="TREND",
+            invalidation_condition="close < 2900",
+            entry_price=Decimal("3000"),
+            stop_loss_price=Decimal("2900"),
+            opened_wake_time=now_t - 7_200_000,
+            position_id=31,
+        )
+    )
+    # Previous conclusion & fired quiet watch
+    await repo.insert_decision(
+        AiTraderDecisionRecord(
+            trader_id=tid,
+            round_no=1,
+            wake_time=now_t - 3_600_000,
+            kind="TRADE",
+            status=DECISION_STATUS_OK,
+            equity=Decimal("9900"),
+            reasoning="[ROUND CONCLUSION]\n[BTCUSDT]\nJudgement: flat\nAction: HOLD\nWaiting: 62000",
+        )
+    )
+    quiet_w = AiTraderWatchRecord(
+        trader_id=tid,
+        round_no=1,
+        symbol="BTCUSDT",
+        for_symbol="BTCUSDT",
+        kind=WATCH_TOUCH_ABOVE,
+        level=Decimal("60500"),
+        note="60500 hit quietly",
+        status="FIRED",
+        fired_at=now_t - 1_200_000,
+        fired_price=Decimal("60550"),
+    )
+    quiet_id = await repo.insert_watch(quiet_w)
+
+    # Set English lang resolver for deterministic assertions
+    class _EnLang:
+        async def of(self, _uid: int) -> AgentLang:
+            return AgentLang.EN
+
+    runner = TraderWakeupRunner(
+        repo,
+        sim,
+        _CapFactory(),  # type: ignore[arg-type]
+        hub,
+        lang_resolver=_EnLang(),
+        market_data=_FullMarket(),
+        econ_repo=_FakeEconRepo(),
+        prompt_assembler=TraderPromptAssembler(prompts),
+        clock_ms=lambda: now_t + 5_000,
+    )
+    dec = await runner.wake(trader, now_t, WakeRound(WakeScope.book(trader), now_t))
+    assert dec.status == DECISION_STATUS_OK, dec.error
+    opening_msg = captured_clients[0].seen_messages[0][0].content
+    stage2_msg = captured_clients[0].seen_messages[1][-1].content
+    _assert_no_unresolved_vars(opening_msg)
+    _assert_no_unresolved_vars(stage2_msg)
+    assert "[Since your last wake-up]" in opening_msg
+    assert "Watch condition hit at" in opening_msg and "60500 hit quietly" in opening_msg
+    assert "[Account]" in opening_msg and '"nowSingapore":' in opening_msg
+    assert "[Last round's conclusion]" in opening_msg
+    assert "[Your commitments]" in opening_msg
+    assert "Check BTC breakout" in opening_msg
+    assert "A message from your owner" in opening_msg
+    assert "[Per symbol since your last wake-up]" in stage2_msg
+    assert "[Recent wake-ups]" in stage2_msg
+    assert "Nasdaq 100 futures" in stage2_msg
+    assert "[Economic calendar]" in stage2_msg
+    assert f"end with the {last_bar_label} candle" in stage2_msg
+    # Quiet watch marked woken and single-round owner note consumed
+    assert quiet_id in await repo.woken_watch_ids([quiet_id])
+    fresh_t = await repo.get_trader(tid)
+    assert fresh_t is not None and fresh_t.owner_note is None
+
+    # Single-symbol watch trigger wake
+    w_trig = AiTraderWatchRecord(
+        trader_id=tid,
+        round_no=1,
+        symbol="BTCUSDT",
+        for_symbol="BTCUSDT",
+        kind=WATCH_TOUCH_ABOVE,
+        level=Decimal("62000"),
+        note="Break 62k",
+        status="FIRED",
+        fired_at=now_t + 10_000,
+        fired_price=Decimal("62050"),
+    )
+    wt_id = await repo.insert_watch(w_trig)
+    w_trig.id = wt_id
+    await runner.wake_triggered(
+        fresh_t,
+        [AlertTrigger(symbol="BTCUSDT", amplitude_pct=Decimal("0.9"), price=Decimal("62050"), direction="UP", fired_at=now_t + 10_000)],
+        WakeRound(WakeScope.of(fresh_t, "BTCUSDT"), now_t + 10_000),
+    )
+    single_opening = captured_clients[1].seen_messages[0][0].content
+    _assert_no_unresolved_vars(single_opening)
+    assert "Volatility alert" in single_opening
+    assert "This round handles BTCUSDT only" in single_opening
+    assert "[Account overview]" in single_opening
+    assert "ETHUSDT LONG position" in single_opening
+    assert "BTCUSDT mark price 61000" in single_opening
+    assert "volatility alert on this symbol" in single_opening

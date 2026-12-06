@@ -568,6 +568,9 @@ class SimTradeClientBridge:
     async def delete_account(self, username: str) -> None:
         await self.sim.delete_account(username)
 
+    async def get_balance_detail(self, sim_user_id: int) -> dict[str, Any]:
+        return await self.sim.get_balance_detail(sim_user_id)
+
     async def get_equity(self, sim_user_id: int) -> Decimal:
         return await self.sim.get_equity(sim_user_id)
 
@@ -1695,6 +1698,9 @@ class AgentRuntime:
             unreported=self.unreported_store,
             system_prompt_fn=self._build_trader_system_prompt,
             on_citations=self.experience_ledger.record_citations,
+            market_data=self.market_bridge,
+            econ_repo=self.econ_repo,
+            prompt_assembler=self.trader_prompt_assembler,
         )
         self.watch_sentinel = WatchSentinel(
             self.trader_repo,

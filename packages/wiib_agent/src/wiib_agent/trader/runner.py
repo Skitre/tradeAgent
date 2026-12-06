@@ -24,6 +24,7 @@ from wiib_agent.devices.protocols import (
     ToolDef,
     UserLangResolverProtocol,
     dumps_json,
+    format_sgt,
     format_sgt_short,
     get_default_prompt_catalog,
     is_unauthorized_error,
@@ -51,6 +52,7 @@ from wiib_agent.trader.models import (
     WakeWindow,
 )
 from wiib_agent.trader.sentinels import (
+    EquityDropTrigger,
     PresetExecutor,
     UnreportedEventsStore,
     WakeTrigger,
@@ -58,6 +60,14 @@ from wiib_agent.trader.sentinels import (
     WatchTrigger,
 )
 from wiib_agent.trader.store import TraderRepository
+from wiib_agent.trader.wake_context import (
+    DecisionText,
+    TriggerText,
+    WakeAccountState,
+    WakeBriefing,
+    WakeObservation,
+    WakeScope,
+)
 from wiib_common.enums import AgentLang
 from wiib_common.i18n import MessageCatalog, get_message_catalog
 
@@ -129,34 +139,7 @@ def _build_action_row(
     return row
 
 
-# ==================== WakeScope, WakeRound & Parallel Desks ====================
-
-
-@dataclass(frozen=True)
-class WakeScope:
-    """Either whole-book (`symbol=None`, all tradable symbols) or single-symbol (`symbol='BTCUSDT'`)."""
-
-    tradable: tuple[str, ...]
-    symbol: str | None = None
-
-    @property
-    def single(self) -> bool:
-        return self.symbol is not None
-
-    @property
-    def desk_key(self) -> str:
-        return self.symbol if self.symbol is not None else "__BOOK__"
-
-    @classmethod
-    def book(cls, trader: AiTraderRecord) -> WakeScope:
-        return cls(tradable=tuple(trader.symbol_list), symbol=None)
-
-    @classmethod
-    def of(cls, trader: AiTraderRecord, symbol: str | None) -> WakeScope:
-        if symbol and symbol.upper() in trader.symbol_list:
-            sym = symbol.upper()
-            return cls(tradable=(sym,), symbol=sym)
-        return cls.book(trader)
+# ==================== WakeRound & Parallel Desks ====================
 
 
 @dataclass
@@ -289,21 +272,78 @@ class WakeBrief:
     facts_text: str = ""
     owner_note: str = ""
     has_commitments: bool = False
+    last_wake_time: int | None = None
+    last_seen: dict[str, int] = field(default_factory=dict)
+    busy_note: str = ""
+    symbols_summary: str = ""
+    history_text: str = ""
+    snapshot_text: str = ""
+    calendar_text: str | None = None
+    coin_facts: str = ""
+    overview_text: str = ""
+
+    def book_observation(self) -> str:
+        return self.observation + self.busy_note
+
+
+def sleep_notice(
+    prompts: PromptCatalogProtocol,
+    lang: AgentLang,
+    window: WakeWindow | None,
+    boundary_ms: int,
+    interval_ms: int,
+    now: int,
+) -> str:
+    """Window end-of-day sleep notice; empty string if full-day or not last boundary."""
+    if window is None or not window.is_last_boundary(boundary_ms, interval_ms):
+        return ""
+    nxt = window.next_boundary_from(boundary_ms + interval_ms, interval_ms)
+    if nxt < 0:
+        return ""
+    hours = (nxt - now) / 3_600_000.0
+    return (
+        "\n"
+        + prompts.get(
+            lang,
+            "trader.wake.sleepNotice",
+            {
+                "window": window.text(),
+                "lastBar": format_sgt_short(boundary_ms),
+                "next": format_sgt_short(nxt),
+                "hours": f"{hours:.1f}",
+            },
+        )
+        + "\n"
+    )
 
 
 class WakeFlow:
     """Base multi-stage prompting flow for one trader wakeup."""
 
-    def __init__(self, brief: WakeBrief, prompts: PromptCatalogProtocol) -> None:
+    def __init__(
+        self,
+        brief: WakeBrief,
+        prompts: PromptCatalogProtocol,
+        *,
+        clock_ms: Callable[[], int] = now_ms,
+    ) -> None:
         self.brief = brief
         self._prompts = prompts
+        self._clock_ms = clock_ms
+        self._trigger_text = TriggerText(prompts)
         self._unlocked: set[str] = set()
         self._last_reply_used_tools = False
 
     def opening(self) -> str:
         raise NotImplementedError
 
-    def next_stage(self, *, budget_exhausted: bool, account_snapshot: Callable[[], str]) -> LlmMessage | None:
+    def next_stage(
+        self,
+        *,
+        budget_exhausted: bool,
+        account_snapshot: Callable[[], str],
+        fresh_snapshot: str | None = None,
+    ) -> LlmMessage | None:
         return None
 
     def opening_allowed(self, symbol: str) -> bool:
@@ -323,6 +363,45 @@ class WakeFlow:
     def unlock(self, symbol: str) -> None:
         self._unlocked.add(symbol.upper())
 
+    def _book_head(self) -> str:
+        b = self.brief
+        interval_ms = WakeIntervals.MS.get(b.trader.interval_code, WakeIntervals.MS[WakeIntervals.DEFAULT])
+        if not b.triggers:
+            boundary = WakeIntervals.align(b.wake_time, interval_ms)
+            return self._prompts.get(
+                b.lang,
+                "trader.wake.routineHeader",
+                {"interval": b.trader.interval_code, "time": format_sgt_short(boundary)},
+            )
+        return (
+            self._trigger_text.head(b.trader, b.triggers, b.wake_time, b.last_wake_time, None, b.lang)
+            + self._prompts.get(b.lang, "trader.wake.triggerNotice", {"interval": b.trader.interval_code})
+            + "\n"
+        )
+
+    def _facts_block(self, *, snapshot_override: str | None = None) -> str:
+        b = self.brief
+        interval_ms = WakeIntervals.MS.get(b.trader.interval_code, WakeIntervals.MS[WakeIntervals.DEFAULT])
+        boundary = WakeIntervals.align(b.wake_time, interval_ms)
+        notice = sleep_notice(
+            self._prompts,
+            b.lang,
+            WakeWindow.of(b.trader.wake_window),
+            boundary,
+            interval_ms,
+            self._clock_ms(),
+        )
+        snap = b.snapshot_text if snapshot_override is None else snapshot_override
+        if b.symbols_summary or b.history_text or snap or b.calendar_text:
+            snap_part = (
+                f"\n{self._prompts.get(b.lang, 'trader.wake.snapshotHeader')}\n{snap}" if snap else ""
+            )
+            cal_part = f"\n{b.calendar_text}" if b.calendar_text else ""
+            return f"{b.symbols_summary}{b.history_text}{snap_part}{cal_part}{notice}"
+        if b.facts_text:
+            return f"{b.facts_text}{notice}"
+        return notice
+
 
 class SingleStageFlow(WakeFlow):
     """Single-stage whole-book flow when no commitments, no triggers, no owner note, and no web search."""
@@ -330,45 +409,41 @@ class SingleStageFlow(WakeFlow):
     def opening(self) -> str:
         lang = self.brief.lang
         mark = self._prompts.get(lang, "trader.mark.conclusion")
-        header = self._prompts.get(
-            lang,
-            "trader.wake.routineHeader",
-            {"interval": self.brief.trader.interval_code, "time": format_sgt_short(self.brief.wake_time)},
-        )
         question = self._prompts.get(lang, "trader.wake.routineQuestion", {"mark": mark})
-        return f"{header}\n{self.brief.observation}{self.brief.facts_text}\n{question}"
+        return f"{self._book_head()}{self.brief.book_observation()}{self._facts_block()}{question}"
 
 
 class TwoStageFlow(WakeFlow):
-    """Two-stage whole-book flow: Stage 1 settle commitments (`openingAllowed=False`) -> Stage 2 scan & [SYMBOL] conclusion."""
+    """Two-stage whole-book flow: Stage 1 settle commitments -> Stage 2 scan & [SYMBOL] conclusion."""
 
-    def __init__(self, brief: WakeBrief, prompts: PromptCatalogProtocol) -> None:
-        super().__init__(brief, prompts)
+    def __init__(
+        self,
+        brief: WakeBrief,
+        prompts: PromptCatalogProtocol,
+        *,
+        clock_ms: Callable[[], int] = now_ms,
+    ) -> None:
+        super().__init__(brief, prompts, clock_ms=clock_ms)
         self._stage = 1
 
     @property
     def is_multi_stage(self) -> bool:
         return True
 
-    def opening_allowed(self, symbol: str) -> bool:
-        if self._stage >= 2:
-            return True
-        if symbol.upper() in self._unlocked:
-            return True
-        return not self.brief.has_commitments
-
     def opening(self) -> str:
         lang = self.brief.lang
         mark = self._prompts.get(lang, "trader.mark.conclusion")
-        header = self._prompts.get(
-            lang,
-            "trader.wake.routineHeader",
-            {"interval": self.brief.trader.interval_code, "time": format_sgt_short(self.brief.wake_time)},
-        )
+        book_q = self._trigger_text.book_questions(self.brief.triggers, lang)
         q1 = self._prompts.get(lang, "trader.wake.stageQuestion", {"mark": mark})
-        return f"{header}\n{self.brief.observation}\n{q1}{self.brief.owner_note}"
+        return f"{self._book_head()}{self.brief.book_observation()}{book_q}{q1}{self.brief.owner_note}"
 
-    def next_stage(self, *, budget_exhausted: bool, account_snapshot: Callable[[], str]) -> LlmMessage | None:
+    def next_stage(
+        self,
+        *,
+        budget_exhausted: bool,
+        account_snapshot: Callable[[], str],
+        fresh_snapshot: str | None = None,
+    ) -> LlmMessage | None:
         if self._stage >= 2:
             return None
         self._stage = 2
@@ -377,7 +452,7 @@ class TwoStageFlow(WakeFlow):
         header = self._prompts.get(lang, "trader.wake.stageTwoHeader")
         key = "trader.wake.stageTwoExhausted" if budget_exhausted else "trader.wake.stageTwoQuestion"
         q2 = self._prompts.get(lang, key, {"mark": mark})
-        return LlmMessage.user(f"{header}\n{self.brief.facts_text}\n{q2}")
+        return LlmMessage.user(f"{header}\n{self._facts_block(snapshot_override=fresh_snapshot)}{q2}")
 
 
 class ThreeStageSearchFlow(WakeFlow):
@@ -387,8 +462,14 @@ class ThreeStageSearchFlow(WakeFlow):
     -> Stage 3 full scan, trading (`openingAllowed=True`) & [SYMBOL] conclusion.
     """
 
-    def __init__(self, brief: WakeBrief, prompts: PromptCatalogProtocol) -> None:
-        super().__init__(brief, prompts)
+    def __init__(
+        self,
+        brief: WakeBrief,
+        prompts: PromptCatalogProtocol,
+        *,
+        clock_ms: Callable[[], int] = now_ms,
+    ) -> None:
+        super().__init__(brief, prompts, clock_ms=clock_ms)
         self._stage = "FACTS"
 
     @property
@@ -399,23 +480,32 @@ class ThreeStageSearchFlow(WakeFlow):
     def final_stage_only(self) -> bool:
         return True
 
+    @property
+    def needs_decision_refresh(self) -> bool:
+        return self._stage == "SEARCH"
+
     def opening_allowed(self, symbol: str) -> bool:
         return self._stage == "DECISION" or symbol.upper() in self._unlocked
 
     def opening(self) -> str:
         lang = self.brief.lang
         mark = self._prompts.get(lang, "trader.mark.conclusion")
-        header = self._prompts.get(
-            lang,
-            "trader.wake.routineHeader",
-            {"interval": self.brief.trader.interval_code, "time": format_sgt_short(self.brief.wake_time)},
-        )
         scope = self._prompts.get(lang, "trader.wake.routineScope")
         flow = self._prompts.get(lang, "trader.wake.routineFlow")
+        book_q = self._trigger_text.book_questions(self.brief.triggers, lang)
         q1 = self._prompts.get(lang, "trader.wake.factsQuestion", {"mark": mark})
-        return f"{header}\n{self.brief.observation}{self.brief.facts_text}\n{scope}\n{flow}\n{q1}{self.brief.owner_note}"
+        return (
+            f"{self._book_head()}{self.brief.book_observation()}{self._facts_block()}"
+            f"{scope}\n{flow}\n{book_q}{q1}{self.brief.owner_note}"
+        )
 
-    def next_stage(self, *, budget_exhausted: bool, account_snapshot: Callable[[], str]) -> LlmMessage | None:
+    def next_stage(
+        self,
+        *,
+        budget_exhausted: bool,
+        account_snapshot: Callable[[], str],
+        fresh_snapshot: str | None = None,
+    ) -> LlmMessage | None:
         if self._stage == "FINISH" or (self._stage == "DECISION" and not self._last_reply_used_tools):
             return None
         lang = self.brief.lang
@@ -428,17 +518,28 @@ class ThreeStageSearchFlow(WakeFlow):
             self._stage = "SEARCH"
             return LlmMessage.user(self._prompts.get(lang, "trader.wake.searchQuestion"))
         self._stage = "DECISION"
-        header = self._prompts.get(lang, "trader.wake.tradingHeader", {"time": format_sgt_short(now_ms())})
+        header = self._prompts.get(lang, "trader.wake.tradingHeader", {"time": format_sgt_short(self._clock_ms())})
+        snap = self.brief.snapshot_text if fresh_snapshot is None else fresh_snapshot
+        snap_part = (
+            f"{self._prompts.get(lang, 'trader.wake.snapshotHeader')}\n{snap}" if snap else ""
+        )
         scope = self._prompts.get(lang, "trader.wake.routineScope")
         q3 = self._prompts.get(lang, "trader.wake.tradingQuestion", {"mark": mark})
-        return LlmMessage.user(f"{header}\n{account_snapshot()}\n{scope}\n{q3}")
+        return LlmMessage.user(f"{header}\n{account_snapshot()}\n{snap_part}{scope}\n{q3}")
 
 
 class SingleSymbolFlow(WakeFlow):
     """Single-symbol round flow: act on trigger -> optional web search -> watches & [SYMBOL] conclusion."""
 
-    def __init__(self, brief: WakeBrief, prompts: PromptCatalogProtocol, *, web_search: bool) -> None:
-        super().__init__(brief, prompts)
+    def __init__(
+        self,
+        brief: WakeBrief,
+        prompts: PromptCatalogProtocol,
+        *,
+        web_search: bool,
+        clock_ms: Callable[[], int] = now_ms,
+    ) -> None:
+        super().__init__(brief, prompts, clock_ms=clock_ms)
         self._web_search = web_search
         self._stage = "ACT"
 
@@ -451,17 +552,36 @@ class SingleSymbolFlow(WakeFlow):
         return self._web_search
 
     def opening(self) -> str:
-        lang = self.brief.lang
-        sym = self.brief.scope.symbol or ""
+        b = self.brief
+        lang = b.lang
+        sym = b.scope.symbol or ""
         mark = self._prompts.get(lang, "trader.mark.conclusion")
+        head = ""
+        if b.triggers:
+            last_seen_sym = b.last_seen.get(sym) if sym else b.last_wake_time
+            head = (
+                self._trigger_text.head(b.trader, b.triggers, b.wake_time, last_seen_sym, sym or None, lang)
+                + self._prompts.get(lang, "trader.wake.triggerNotice", {"interval": b.trader.interval_code})
+                + "\n"
+            )
         scope = self._prompts.get(lang, "trader.wake.single.scope", {"symbol": sym})
         flow = self._prompts.get(
             lang, "trader.wake.single.flowSearch" if self._web_search else "trader.wake.single.flow"
         )
+        q_block = self._trigger_text.questions(b.triggers, lang)
         act = self._prompts.get(lang, "trader.wake.single.actFirst", {"mark": mark})
-        return f"{scope}\n{self.brief.observation}{self.brief.facts_text}\n{flow}\n{act}"
+        return (
+            f"{head}{scope}\n{b.observation}{b.coin_facts}{b.overview_text}"
+            f"\n{flow}\n{q_block}{act}"
+        )
 
-    def next_stage(self, *, budget_exhausted: bool, account_snapshot: Callable[[], str]) -> LlmMessage | None:
+    def next_stage(
+        self,
+        *,
+        budget_exhausted: bool,
+        account_snapshot: Callable[[], str],
+        fresh_snapshot: str | None = None,
+    ) -> LlmMessage | None:
         if self._stage == "DONE" or (self._stage == "CLOSE" and not self._last_reply_used_tools):
             return None
         lang = self.brief.lang
@@ -481,17 +601,23 @@ class SingleSymbolFlow(WakeFlow):
 class WakeFlows:
     """Factory choosing the 1-3 stage wake flow for a round."""
 
-    def __init__(self, prompts: PromptCatalogProtocol | None = None) -> None:
+    def __init__(
+        self,
+        prompts: PromptCatalogProtocol | None = None,
+        *,
+        clock_ms: Callable[[], int] = now_ms,
+    ) -> None:
         self._prompts = prompts or get_default_prompt_catalog()
+        self._clock_ms = clock_ms
 
     def choose(self, brief: WakeBrief, *, web_search: bool) -> WakeFlow:
         if brief.scope.single:
-            return SingleSymbolFlow(brief, self._prompts, web_search=web_search)
+            return SingleSymbolFlow(brief, self._prompts, web_search=web_search, clock_ms=self._clock_ms)
         if web_search:
-            return ThreeStageSearchFlow(brief, self._prompts)
+            return ThreeStageSearchFlow(brief, self._prompts, clock_ms=self._clock_ms)
         if brief.triggers or bool(brief.owner_note.strip()) or brief.has_commitments:
-            return TwoStageFlow(brief, self._prompts)
-        return SingleStageFlow(brief, self._prompts)
+            return TwoStageFlow(brief, self._prompts, clock_ms=self._clock_ms)
+        return SingleStageFlow(brief, self._prompts, clock_ms=self._clock_ms)
 
 
 # ==================== TraderWakeupRunner ====================
@@ -524,6 +650,9 @@ class TraderWakeupRunner:
         system_prompt_fn: Callable[[AiTraderRecord, AgentLang], str] | None = None,
         on_citations: Callable[[int, int, set[int], bool], Any] | None = None,
         clock_ms: Callable[[], int] = now_ms,
+        market_data: Any | None = None,
+        econ_repo: Any | None = None,
+        prompt_assembler: Any | None = None,
     ) -> None:
         self._repo = repo
         self._sim = sim_client
@@ -535,10 +664,26 @@ class TraderWakeupRunner:
         self._lang_resolver = lang_resolver or DefaultUserLangResolver()
         self._presets = presets
         self._unreported = unreported or UnreportedEventsStore(repo)
-        self._flows = WakeFlows(self._prompts)
+        self._flows = WakeFlows(self._prompts, clock_ms=clock_ms)
         self._system_prompt_fn = system_prompt_fn
         self._on_citations = on_citations
         self._clock_ms = clock_ms
+        self._market = market_data
+        self._econ_repo = econ_repo
+        self._prompt_assembler = prompt_assembler
+        self._trigger_text = TriggerText(self._prompts)
+        self._decision_text = DecisionText(self._prompts)
+        self._observation = WakeObservation(
+            repo, market_data=market_data, prompts=self._prompts, econ_repo=econ_repo
+        )
+        self._briefing = WakeBriefing(
+            repo,
+            sim_client,
+            market_data=market_data,
+            econ_repo=econ_repo,
+            prompts=self._prompts,
+            clock_ms=clock_ms,
+        )
 
     @classmethod
     def wake_budget_seconds(cls, boundary_ms: int, interval_ms: int, now: int) -> int:
@@ -622,6 +767,25 @@ class TraderWakeupRunner:
 
             positions = await self._sim.get_all_positions(trader.sim_user_id)
             pending_orders = await self._sim.get_pending_orders(trader.sim_user_id, None)
+            closed_positions: list[dict[str, Any]] | None = None
+            try:
+                closed_positions = list(await self._sim.get_closed_positions(trader.sim_user_id, limit=200))
+            except Exception as exc:
+                logger.warning("[Trader] get_closed_positions failed traderId=%s: %s", trader.id, exc)
+
+            # Reconcile plans before bust-out check so closed trades enter debrief/review
+            from wiib_agent.trader.service import reconcile_trader_plans_with_events
+
+            live_plans, raw_reconcile_events = await reconcile_trader_plans_with_events(
+                self._repo,
+                self._sim,
+                trader,
+                open_positions=positions,
+                closed_positions=closed_positions,
+                pending_orders=pending_orders,
+            )
+            if raw_reconcile_events:
+                await self._unreported.add(trader.id, self._observation.plan_event_lines(raw_reconcile_events, lang))
 
             if equity < self.BUST_OUT_FLOOR:
                 decision.status = DECISION_STATUS_OK
@@ -652,31 +816,50 @@ class TraderWakeupRunner:
                 raise RuntimeError("No BYOK LLM endpoint configured")
 
             web_search = bool(trader.web_search_enabled and endpoint.supports_search)
-            owner_note_block = ""
-            injected_note: str | None = None
-            if not rnd.scope.single and kind in (KIND_TRADE, KIND_MANUAL) and trader.owner_note and trader.owner_note_rounds > 0:
-                injected_note = trader.owner_note
-                owner_note_block = f"\n[Owner Note ({trader.owner_note_rounds} rounds left)]\n{trader.owner_note}\n"
+            owner_note_tuple = self._format_owner_note(trader, lang, rnd.scope.single, kind, triggers)
 
             reported_events = await self._unreported.read(trader.id)
             due_events = [
                 e for e in reported_events if (not rnd.scope.single) or e.get("symbol") == rnd.scope.symbol
             ]
-            events_text = "".join(str(e.get("text", "")) for e in due_events)
-            obs_text = (
-                f"[Account] equity={equity} positions={len(positions)} pendingOrders={len(pending_orders)}\n"
-                f"{events_text}"
+
+            prepared = await self._briefing.prepare(
+                trader,
+                rnd.scope,
+                wake_time,
+                kind,
+                equity,
+                positions,
+                pending_orders,
+                live_plans,
+                due_events,
+                triggers,
+                rnd.busy_elsewhere,
+                lang,
+                closed_positions=closed_positions,
+                owner_note_tuple=owner_note_tuple,
+                consume_note_fn=self._consume_owner_note,
             )
+            watch_hits = dict(prepared.watch_hits)
+
             brief = WakeBrief(
                 trader=trader,
                 scope=rnd.scope,
                 lang=lang,
                 wake_time=wake_time,
-                triggers=triggers,
-                observation=obs_text,
-                facts_text=f"[Symbols] {', '.join(rnd.scope.tradable)}\n",
-                owner_note=owner_note_block,
-                has_commitments=bool(positions or pending_orders),
+                triggers=list(triggers),
+                observation=prepared.observation,
+                owner_note=prepared.owner_note,
+                has_commitments=prepared.has_commitments,
+                last_wake_time=prepared.last_wake_time,
+                last_seen=prepared.last_seen,
+                busy_note=prepared.busy_note,
+                symbols_summary=prepared.symbols_summary,
+                history_text=prepared.history_text,
+                snapshot_text=prepared.snapshot_text,
+                calendar_text=prepared.calendar_text,
+                coin_facts=prepared.coin_facts,
+                overview_text=prepared.overview_text,
             )
             flow = self._flows.choose(brief, web_search=web_search)
             system_prompt = (
@@ -697,6 +880,8 @@ class TraderWakeupRunner:
                         "deadline_ms": deadline_ms,
                         "lang": lang,
                         "opening_allowed": flow.opening_allowed,
+                        "only_symbol": rnd.scope.symbol,
+                        "include_web_search": web_search,
                     }
                 )
 
@@ -718,6 +903,43 @@ class TraderWakeupRunner:
             total_completion_tokens: int | None = None
             total_tokens: int | None = None
             total_cached_tokens: int | None = None
+            unlocks = (not rnd.scope.single) and web_search
+
+            latest_positions = list(positions)
+            latest_orders = list(pending_orders)
+            latest_live_plans = list(live_plans)
+            latest_armed = await self._repo.list_armed_watches(trader.id, trader.round_no)
+
+            def _sync_coin_state(sym: str) -> str | None:
+                try:
+                    acct = json.loads(
+                        WakeAccountState.account_state_json(
+                            self._prompts,
+                            lang,
+                            lambda s: s.upper() == sym.upper(),
+                            decision.equity or equity,
+                            latest_positions,
+                            latest_orders,
+                            latest_live_plans,
+                            self._clock_ms(),
+                        )
+                    )
+                    acct["watches"] = [
+                        {
+                            "symbol": w.symbol,
+                            "forSymbol": w.for_symbol,
+                            "kind": w.kind,
+                            "level": float(w.level) if w.level is not None else None,
+                            "period": w.period,
+                            "atTime": format_sgt(w.at_time) if w.at_time is not None else None,
+                            "note": w.note,
+                        }
+                        for w in latest_armed
+                        if w.for_symbol.upper() == sym.upper()
+                    ]
+                    return dumps_json(acct)
+                except Exception:
+                    return None
 
             def _on_model_end(_n: int, msg: LlmMessage) -> None:
                 for tc in msg.tool_calls:
@@ -748,12 +970,26 @@ class TraderWakeupRunner:
                     return []
                 out: list[LlmMessage] = []
                 if arr.routine_boundary is not None:
-                    out.append(LlmMessage.user(f"Routine boundary reached: {format_sgt_short(arr.routine_boundary)}"))
+                    out.append(LlmMessage.user(self._trigger_text.routine_due(trader, arr.routine_boundary, lang)))
                 for trig in arr.triggers:
                     taken_triggers.append(trig)
                     if trig.symbol is not None:
                         flow.unlock(trig.symbol)
-                    out.append(LlmMessage.user(f"Trigger arrived: {trig.kind} {trig.symbol or ''}"))
+                    if isinstance(trig, WatchTrigger):
+                        if trig.watch.id in watch_hits:
+                            continue
+                        watch_hits[trig.watch.id] = self._clock_ms()
+                    c_state = _sync_coin_state(trig.symbol) if trig.symbol is not None else None
+                    out.append(
+                        LlmMessage.user(
+                            self._trigger_text.interjection(
+                                trig,
+                                c_state,
+                                unlocks and (trig.symbol is not None),
+                                lang,
+                            )
+                        )
+                    )
                 return out
 
             while True:
@@ -786,9 +1022,33 @@ class TraderWakeupRunner:
                 if loop_result.usage.cached_tokens is not None:
                     total_cached_tokens = (total_cached_tokens or 0) + loop_result.usage.cached_tokens
 
+                budget_exhausted = total_calls >= max_calls
+                fresh_snap: str | None = None
+                fresh_acct = ""
+                if flow.is_multi_stage and not budget_exhausted:
+                    # Keep cached state current for any subsequent stage or interjection
+                    try:
+                        latest_positions = await self._sim.get_all_positions(trader.sim_user_id)
+                        latest_orders = await self._sim.get_pending_orders(trader.sim_user_id, None)
+                        latest_live_plans = await self._repo.list_plans(trader.id, trader.round_no, status="LIVE")
+                        latest_armed = await self._repo.list_armed_watches(trader.id, trader.round_no)
+                    except Exception:
+                        pass
+                    if not rnd.scope.single and (
+                        isinstance(flow, TwoStageFlow)
+                        or (isinstance(flow, ThreeStageSearchFlow) and flow.needs_decision_refresh)
+                    ):
+                        fresh_snap = await self._briefing.fresh_snapshot(rnd.scope, lang)
+                    if isinstance(flow, ThreeStageSearchFlow) and flow.needs_decision_refresh:
+                        fresh_acct = await self._briefing.fresh_account_json(
+                            trader, rnd.scope, self._clock_ms(), lang
+                        )
+
                 next_msg = flow.next_stage(
-                    budget_exhausted=(total_calls >= max_calls),
-                    account_snapshot=lambda: f"[Account] equity={decision.equity}",
+                    budget_exhausted=budget_exhausted,
+                    account_snapshot=lambda acct=fresh_acct: acct
+                    or dumps_json({"equity": float(decision.equity or equity)}),
+                    fresh_snapshot=fresh_snap,
                 )
                 if next_msg is None:
                     break
@@ -828,13 +1088,10 @@ class TraderWakeupRunner:
             await self._repo.insert_decision(decision)
             run.end(decision.id)
 
-            if injected_note is not None:
-                await self._repo.decrement_owner_note(trader.id, injected_note)
             if trader.consecutive_failures > 0:
                 await self._repo.update_trader_fields(trader.id, {"consecutive_failures": 0})
             if due_events:
                 await self._unreported.clear(trader.id, due_events)
-            watch_hits = {t.watch.id: wake_time for t in taken_triggers if isinstance(t, WatchTrigger)}
             if watch_hits:
                 await self._repo.mark_watches_woken(watch_hits)
             await self._record_citations(trader, decision, actions_log)
@@ -845,6 +1102,13 @@ class TraderWakeupRunner:
             msg = str(exc) or type(exc).__name__
             if isinstance(exc, TimeoutError):
                 msg = self._prompts.get(lang, "trader.error.wakeTimeout", {"seconds": budget_seconds})
+            missed_dd = [
+                {"symbol": None, "text": self._trigger_text.missed_equity_drop(t, lang)}
+                for t in taken_triggers
+                if isinstance(t, EquityDropTrigger)
+            ]
+            if missed_dd:
+                await self._unreported.add(trader.id, missed_dd)
             decision.status = DECISION_STATUS_ERROR
             decision.error = msg[:500]
             decision.latency_ms = self._clock_ms() - start
@@ -882,12 +1146,36 @@ class TraderWakeupRunner:
             )
         await self._repo.update_trader_fields(trader.id, fields)
 
+    def _format_owner_note(
+        self, trader: AiTraderRecord, lang: AgentLang, is_single: bool, kind: str, triggers: Sequence[WakeTrigger]
+    ) -> tuple[str, str | None]:
+        if is_single or triggers or kind not in (KIND_TRADE, KIND_MANUAL):
+            return "", None
+        note = trader.owner_note
+        if not note or not note.strip():
+            return "", None
+        if self._prompt_assembler is not None and hasattr(self._prompt_assembler, "format_owner_note"):
+            return self._prompt_assembler.format_owner_note(trader, lang)
+        from wiib_agent.trader.service import TraderPromptAssembler
+
+        return TraderPromptAssembler(prompts=self._prompts).format_owner_note(trader, lang)
+
+    async def _consume_owner_note(self, trader: AiTraderRecord, injected_note: str) -> None:
+        raw = trader.owner_note_rounds
+        rounds = raw if (raw is not None and raw > 0) else 1
+        left = max(0, rounds - 1)
+        await self._repo.decrement_owner_note(trader.id, injected_note)
+        if left == 0:
+            trader.owner_note = None
+        trader.owner_note_rounds = left
+
     async def _record_citations(
         self, trader: AiTraderRecord, decision: AiTraderDecisionRecord, actions: list[dict[str, Any]]
     ) -> None:
         if self._on_citations is None or not decision.reasoning:
             return
-        ids = {int(m.group(1)) for m in _LEDGER_REF_RE.finditer(decision.reasoning)}
+        text = self._decision_text.conclusion_block(decision.reasoning) or decision.reasoning
+        ids = DecisionText.ledger_refs(text)
         if not ids:
             return
         opened = any(a.get("tool") == "open_position" and a.get("status") == "ok" for a in actions)
