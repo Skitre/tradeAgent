@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from collections.abc import AsyncIterator, Sequence
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -12,11 +14,20 @@ import pytest
 
 from wiib_agent.devices.protocols import (
     EndpointConfig,
+    KlineBarData,
     LlmMessage,
     LlmResponse,
     LlmStreamChunk,
     ToolDef,
     UsageSnapshot,
+    dt_to_ms,
+)
+from wiib_agent.learning.case_files import (
+    CancelledEnd,
+    CaseFileBuilder,
+    CaseFileRenderer,
+    LadderReplay,
+    Outcome,
 )
 from wiib_agent.learning.debrief_runner import BAR_MS, MAX_AGE_MS, RETRY_DELAYS_MS, WAIT_MS, DebriefRunner
 from wiib_agent.learning.experience_ledger import (
@@ -501,3 +512,355 @@ async def test_review_runner_zero_token_skip_and_full_settlement() -> None:
     assert sched.try_occupy(tid) is False
     sched.release(tid)
     assert sched.is_busy(tid) is False
+
+
+class _CaseMarket:
+    def __init__(self, bars_5m: list[KlineBarData], bars_1h: list[KlineBarData] | None = None) -> None:
+        self._bars_5m = bars_5m
+        self._bars_1h = bars_1h or []
+
+    async def load_klines(self, symbol: str, interval: str, from_ms: int, to_ms: int) -> list[KlineBarData]:
+        src = self._bars_1h if interval == "1h" else self._bars_5m
+        return [b for b in src if from_ms <= b.open_time <= to_ms]
+
+    async def load_mark_price(self, symbol: str) -> Decimal | None:
+        return self._bars_5m[-1].close if self._bars_5m else None
+
+
+def _no_unresolved_placeholders(text: str) -> None:
+    hits = re.findall(r"\{\{[^}]+\}\}", text)
+    assert not hits, f"Unresolved template placeholders: {hits}\n--- TEXT ---\n{text}"
+
+
+@pytest.mark.asyncio
+async def test_ladder_replay_case_file_builder_renderer_and_play_stats() -> None:
+    from wiib_agent.devices.protocols import get_default_prompt_catalog
+    from wiib_agent.trader.wake_context import PlayStatsAssembler
+
+    base_ms = int(datetime(2026, 6, 1, 8, 0, tzinfo=UTC).timestamp() * 1000)
+    # Build 5m bars from base_ms across 26h so both replay window and after-close/24h window are covered.
+    bars_5m: list[KlineBarData] = []
+    for i in range(320):
+        t = base_ms + i * 300_000
+        if i < 6:
+            # Rally from 60000 -> 62400 (hits 1R=61000, 1.5R=61500, 2R=62000, below 3R=63000 initially)
+            lo = Decimal("59800") + Decimal(i * 100)
+            hi = Decimal("60600") + Decimal(i * 400)
+            c = hi - Decimal("100")
+        elif i < 12:
+            # Pull back toward 59500 (still above 59000 initial stop), then bounce past 63200
+            lo = Decimal("59400")
+            hi = Decimal("61000")
+            c = Decimal("60200")
+        elif i == 12:
+            lo = Decimal("60100")
+            hi = Decimal("63500")
+            c = Decimal("63300")
+        else:
+            lo = Decimal("61800")
+            hi = Decimal("62600")
+            c = Decimal("62200")
+        bars_5m.append(
+            KlineBarData(
+                symbol="BTCUSDT",
+                interval="5m",
+                open_time=t,
+                open=lo + Decimal("50"),
+                high=hi,
+                low=lo,
+                close=c,
+                volume=Decimal("100"),
+                close_time=t + 299_999,
+            )
+        )
+    bars_1h = [
+        KlineBarData(
+            symbol="BTCUSDT",
+            interval="1h",
+            open_time=base_ms + h * 3_600_000,
+            open=Decimal("60000"),
+            high=Decimal("63500") if h == 1 else Decimal("62600"),
+            low=Decimal("59400") if h == 0 else Decimal("61800"),
+            close=Decimal("62200"),
+            volume=Decimal("1000"),
+            close_time=base_ms + (h + 1) * 3_600_000 - 1,
+        )
+        for h in range(26)
+    ]
+    market = _CaseMarket(bars_5m, bars_1h)
+    builder = CaseFileBuilder(market)
+    renderer = CaseFileRenderer(get_default_prompt_catalog())
+
+    opened_ms = base_ms + 300_000
+    closed_ms = base_ms + 10 * 300_000
+    pos = {
+        "id": 501,
+        "symbol": "BTCUSDT",
+        "side": "LONG",
+        "quantity": Decimal("1"),
+        "entryPrice": Decimal("60000"),
+        "closedPrice": Decimal("61500"),
+        "closedPnl": Decimal("1490"),
+        "leverage": 5,
+        "createdAt": opened_ms,
+        "updatedAt": closed_ms,
+    }
+    plan = AiTraderPlanRecord(
+        id=11,
+        trader_id=1,
+        round_no=1,
+        symbol="BTCUSDT",
+        side="LONG",
+        play_type="BREAKOUT",
+        signals_used="EMA breakout",
+        invalidation_condition="5m close < 58900",
+        status=PLAN_STATUS_CLOSED,
+        opened_wake_time=opened_ms,
+        closed_wake_time=closed_ms,
+        entry_price=Decimal("60000"),
+        stop_loss_price=Decimal("59000"),
+        take_profits_json=json.dumps([{"price": "62000", "percent": "100"}]),
+        position_id=501,
+        entry_ctx_json=json.dumps({"regime": "trend", "atr14": 480, "adx": 31}),
+        entries_json=json.dumps(
+            [
+                {
+                    "kind": "INITIAL",
+                    "filledPrice": "60000",
+                    "quantity": "1",
+                    "stop": "59000",
+                    "targets": [{"price": "62000", "percent": "100"}],
+                    "placedAt": opened_ms,
+                    "closedAt": opened_ms,
+                    "status": "FILLED",
+                }
+            ]
+        ),
+    )
+
+    case = await builder.build(pos, plan)
+    assert case.replay is not None
+    assert len(case.replay.widths) == 4
+    assert case.replay.widths[0].outcome in (Outcome.TARGET, Outcome.STOP, Outcome.OPEN)
+    assert case.replay.fav_r > 0 and case.replay.hold_r is not None
+    assert case.path is not None and len(case.path.hourly) >= 1 and case.path.best_after == Decimal("63500")
+
+    for lang in (AgentLang.ZH, AgentLang.EN):
+        rendered = renderer.render(case, lang)
+        _no_unresolved_placeholders(rendered)
+        assert "BTCUSDT" in rendered and "[501]" in rendered
+        guide = renderer.guide(lang)
+        _no_unresolved_placeholders(guide)
+
+    # Cancelled limit case (price crossed & stopped / not crossed)
+    cancelled_plan = AiTraderPlanRecord(
+        id=12,
+        trader_id=1,
+        round_no=1,
+        symbol="BTCUSDT",
+        side="LONG",
+        play_type="PULLBACK",
+        status="CANCELLED",
+        entry_price=Decimal("59700"),
+        stop_loss_price=Decimal("59000"),
+        take_profits_json=json.dumps([{"price": "62000", "percent": "100"}]),
+    )
+    cl = await builder.cancelled_limit(cancelled_plan, base_ms + 300_000)
+    assert cl is not None and cl.end != CancelledEnd.NOT_CROSSED
+
+    win = await builder.market("BTCUSDT", base_ms, base_ms + 20 * 3_600_000)
+    assert win is not None and win.high == Decimal("63500") and len(CaseFileBuilder.hourly_bars(bars_5m[:24])) >= 1
+
+    # PlayStatsAssembler.assemble_with_replay (3 trades so replay summary threshold is met)
+    assembler = PlayStatsAssembler(get_default_prompt_catalog())
+    stats_1 = await assembler.assemble_with_replay([pos], [plan], builder, AgentLang.EN)
+    assert stats_1 is not None and "BREAKOUT" in stats_1
+    stats_en = await assembler.assemble_with_replay([pos, pos, pos], [plan, plan, plan], builder, AgentLang.EN)
+    assert stats_en is not None
+    _no_unresolved_placeholders(stats_en)
+    replay_only = assembler.replay_lines([case.replay], AgentLang.EN)
+    _no_unresolved_placeholders(replay_only)
+    assert "BREAKOUT" in stats_en and "1x" in replay_only or "1R" in replay_only or "stop" in replay_only.lower()
+
+    # Direct LadderReplay invocation with initial entry dict list
+    direct = LadderReplay.replay(
+        pos,
+        [
+            {
+                "kind": "INITIAL",
+                "filledPrice": "60000",
+                "quantity": "1",
+                "stop": "59000",
+                "targets": [{"price": "62000", "percent": "100"}],
+                "placedAt": opened_ms,
+                "closedAt": opened_ms,
+                "status": "FILLED",
+            }
+        ],
+        bars_5m[:30],
+        with_adds=False,
+    )
+    assert direct is not None and direct.widths[0].outcome == Outcome.TARGET
+
+
+@pytest.mark.asyncio
+async def test_debrief_and_review_prompts_render_casefiles_market_and_watches() -> None:
+    from wiib_agent.trader.models import KIND_TRADE, WATCH_STATUS_FIRED, WATCH_TOUCH_ABOVE, AiTraderWatchRecord
+    from wiib_agent.trader.wake_context import PlayStatsAssembler
+
+    base_ms = int(datetime(2026, 6, 1, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    bars_5m = [
+        KlineBarData(
+            symbol="BTCUSDT",
+            interval="5m",
+            open_time=base_ms + i * 300_000,
+            open=Decimal("60000"),
+            high=Decimal("62200"),
+            low=Decimal("59600"),
+            close=Decimal("61800"),
+            volume=Decimal("50"),
+            close_time=base_ms + (i + 1) * 300_000 - 1,
+        )
+        for i in range(400)
+    ]
+    bars_1h = [
+        KlineBarData(
+            symbol="BTCUSDT",
+            interval="1h",
+            open_time=base_ms + h * 3_600_000,
+            open=Decimal("60000"),
+            high=Decimal("62500"),
+            low=Decimal("59200"),
+            close=Decimal("61900"),
+            volume=Decimal("500"),
+            close_time=base_ms + (h + 1) * 3_600_000 - 1,
+        )
+        for h in range(48)
+    ]
+    market = _CaseMarket(bars_5m, bars_1h)
+
+    class _CapturingClient(_StaticLlmClient):
+        def __init__(self, text: str, tools: Sequence[ToolDef] = ()) -> None:
+            super().__init__(text, tools)
+            self.seen_messages: list[Sequence[LlmMessage]] = []
+
+        async def call(self, messages: Sequence[LlmMessage], *, no_cache: bool = False, cancel_event: asyncio.Event | None = None) -> LlmResponse:
+            self.seen_messages.append(list(messages))
+            return await super().call(messages, no_cache=no_cache, cancel_event=cancel_event)
+
+    class _CapFactory(_LearningLlmFactory):
+        async def build_client(self, user_id: int, *, endpoint: EndpointConfig, system_prompt: str, tools: Sequence[ToolDef] = (), web_search: bool = False) -> _CapturingClient:
+            c = _CapturingClient(self.text, tools)
+            self.built_clients.append(c)
+            return c
+
+    trader_repo = InMemoryTraderRepository()
+    exp_repo = InMemoryExperienceRepository()
+    trader = AiTraderRecord(user_id=10, name="PromptBot", status=STATUS_RUNNING, symbols="BTCUSDT", sim_user_id=802, round_no=1)
+    tid = await trader_repo.insert_trader(trader)
+    ledger = ExperienceLedger(exp_repo, trader_repo)
+    e_id = await exp_repo.insert_experience(
+        ExperienceRecord(trader_id=tid, round_no=1, play_type="BREAKOUT", kind=KIND_HYPOTHESIS, slot=SLOT_ENTRY, direction=DIR_OPPORTUNITY, text="Wait for pullback confirmation", created_review_id=1)
+    )
+
+    open_ms = base_ms + 3_600_000
+    close_ms = base_ms + 7_200_000
+    plan_id = await trader_repo.insert_plan(
+        AiTraderPlanRecord(
+            trader_id=tid,
+            round_no=1,
+            symbol="BTCUSDT",
+            side="LONG",
+            play_type="BREAKOUT",
+            invalidation_condition="close < 59000",
+            status=PLAN_STATUS_CLOSED,
+            opened_wake_time=open_ms,
+            closed_wake_time=close_ms,
+            entry_price=Decimal("60000"),
+            stop_loss_price=Decimal("59000"),
+            take_profits_json=json.dumps([{"price": "62000", "percent": "100"}]),
+            position_id=990,
+        )
+    )
+    await trader_repo.insert_decision(
+        AiTraderDecisionRecord(
+            trader_id=tid,
+            round_no=1,
+            wake_time=open_ms,
+            kind=KIND_TRADE,
+            status=DECISION_STATUS_OK,
+            actions_json=json.dumps([{"tool": "open_position", "args": {"symbol": "BTCUSDT"}, "status": "ok"}]),
+            reasoning="[ROUND CONCLUSION]\n[OVERALL]\nTrend up\n\n[BTCUSDT]\nOpened breakout long.",
+        )
+    )
+    await trader_repo.insert_decision(
+        AiTraderDecisionRecord(
+            trader_id=tid,
+            round_no=1,
+            wake_time=close_ms,
+            kind=KIND_TRADE,
+            status=DECISION_STATUS_OK,
+            actions_json=json.dumps([{"tool": "close_position", "args": {"symbol": "BTCUSDT"}, "status": "ok"}]),
+            reasoning="[ROUND CONCLUSION]\n[BTCUSDT]\nClosed at target.",
+        )
+    )
+    sim = _LearningSimClient()
+    sim.closed.append(
+        {
+            "id": 990,
+            "symbol": "BTCUSDT",
+            "side": "LONG",
+            "quantity": Decimal("1"),
+            "entryPrice": Decimal("60000"),
+            "closedPrice": Decimal("62000"),
+            "closedPnl": Decimal("2000"),
+            "leverage": 5,
+            "createdAt": open_ms,
+            "updatedAt": close_ms,
+        }
+    )
+
+    due_ms = close_ms + WAIT_MS + BAR_MS
+    llm_factory = _CapFactory(f"[DEBRIEF]\nClean breakout.\n\n[SORTING]\n#{e_id} UNDER 990 | followed rule")
+    debrief_runner = DebriefRunner(trader_repo, sim, llm_factory, ledger, market_data=market, clock_ms=lambda: due_ms)
+    due = await debrief_runner.next_due(trader, due_ms)
+    assert due is not None and plan_id > 0
+    dec = await debrief_runner.debrief(trader, due)
+    assert dec.status == DECISION_STATUS_OK
+    debrief_prompt = llm_factory.built_clients[-1].seen_messages[0][0].content  # type: ignore[attr-defined]
+    _no_unresolved_placeholders(debrief_prompt)
+    assert "BTCUSDT" in debrief_prompt and f"#{e_id}" in debrief_prompt and "Clean" not in debrief_prompt
+
+    # Also exercise ReviewMaterialAssembler with fired watch + open held position + market OHLC
+    boundary = close_ms + WAIT_MS + 3_600_000
+    await trader_repo.insert_watch(
+        AiTraderWatchRecord(
+            trader_id=tid,
+            round_no=1,
+            symbol="BTCUSDT",
+            for_symbol="BTCUSDT",
+            kind=WATCH_TOUCH_ABOVE,
+            level=Decimal("61500"),
+            note="Breakout level",
+            status=WATCH_STATUS_FIRED,
+            fired_at=close_ms - 600_000,
+            fired_price=Decimal("61550"),
+            woke_at=close_ms,
+        )
+    )
+    assembler = ReviewMaterialAssembler(trader_repo, sim, ledger, market_data=market)
+    from wiib_agent.trader.models import KIND_DEBRIEF
+
+    assert dt_to_ms(dec.wake_time) is not None
+    assert dec.kind == KIND_DEBRIEF
+    for lang in (AgentLang.ZH, AgentLang.EN):
+        mat = await assembler.assemble(trader, base_ms, boundary, lang)
+        _no_unresolved_placeholders(mat.play_stats_block)
+        _no_unresolved_placeholders(mat.cases_block)
+        _no_unresolved_placeholders(mat.market_block)
+        _no_unresolved_placeholders(mat.watch_block)
+        _no_unresolved_placeholders(mat.ledger_block)
+        assert "BTCUSDT" in mat.market_block
+        assert "61500" in mat.watch_block
+        assert f"#{e_id}" in mat.ledger_block
+        assert PlayStatsAssembler.FETCH_LIMIT == 200

@@ -17,9 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -40,6 +41,7 @@ from wiib_agent.devices.protocols import (
     now_ms,
     sgt_day,
 )
+from wiib_agent.learning.case_files import CaseFileBuilder, CaseFileRenderer, humanize_duration
 from wiib_agent.learning.debrief_runner import WAIT_MS, DebriefRunner
 from wiib_agent.learning.experience_ledger import (
     KIND_FINDING,
@@ -70,6 +72,13 @@ from wiib_agent.trader.models import (
 )
 from wiib_agent.trader.service import reconcile_trader_plans
 from wiib_agent.trader.store import TraderRepository
+from wiib_agent.trader.wake_context import (
+    DecisionText,
+    PlayStatsAssembler,
+    WatchText,
+    money_str,
+    num_str,
+)
 from wiib_common.enums import AgentLang
 
 logger = logging.getLogger(__name__)
@@ -134,6 +143,10 @@ class ReviewMaterialAssembler:
         self._market = market_data
         self._prompts = prompts or get_default_prompt_catalog()
         self._parser = ExperienceOpParser(self._prompts)
+        self._case_builder = CaseFileBuilder(market_data)
+        self._case_renderer = CaseFileRenderer(self._prompts)
+        self._play_stats = PlayStatsAssembler(self._prompts)
+        self._decision_text = DecisionText(self._prompts)
 
     async def last_review(self, trader_id: int, round_no: int) -> AiTraderDecisionRecord | None:
         rows = await self._repo.list_decisions(trader_id, round_no, limit=1, kinds=[KIND_REVIEW])
@@ -240,109 +253,319 @@ class ReviewMaterialAssembler:
         )
 
         # 2. Play-type breakdown + counterfactual stop/target replay summary
-        play_groups: dict[str, list[Decimal]] = {}
-        for pos, plan, _ in batch:
-            pt = plan.play_type or "OTHER"
-            pnl = Decimal(str(pos.get("closedPnl") or pos.get("closed_pnl") or "0"))
-            play_groups.setdefault(pt, []).append(pnl)
-        play_lines = ["[Play-Type Breakdown & Counterfactual Summary]"]
-        for pt, pnls in sorted(play_groups.items()):
-            w = sum(1 for x in pnls if x > 0)
-            net = sum(pnls, Decimal("0"))
-            play_lines.append(f"- {pt}: n={len(pnls)} wins={w} net={ExperienceLedger.format_money(net)}")
-        play_stats_block = "\n".join(play_lines) if play_groups else ""
+        all_plans = await self._repo.list_plans(trader.id, trader.round_no)
+        closed_positions = (
+            await self._sim.get_closed_positions(trader.sim_user_id, limit=PlayStatsAssembler.FETCH_LIMIT)
+            if trader.sim_user_id is not None
+            else []
+        )
+        play_stats_block = (
+            await self._play_stats.assemble_with_replay(closed_positions, all_plans, self._case_builder, lang)
+        ) or ""
 
-        # 3. Up to 20 debriefed closed trades in the 24h-lagged window
+        # 3. Up to 20 debriefed closed trades in the 24h-lagged window (with CaseFiles & Replay)
         plan_ids: list[int] = []
         period_trades: dict[int, PeriodTrade] = {}
         debrief_classifies: dict[int, list[ClassifyOp]] = {}
-        case_lines = [self._prompts.get(lang, "reviewer.label.casesHeader", {"guide": ""})]
-        if not batch:
+        actives = await self._ledger.active(trader.id, trader.round_no)
+        tallies = await self._ledger.tallies(actives)
+        retired = await self._ledger.retired(trader.id, trader.round_no)
+        gap_allowed: dict[int, set[int]] = {}
+        built_cases = [await self._case_builder.build(pos, plan) for pos, plan, _ in batch]
+        debrief_by_pid = {int(pos["id"]): debrief for pos, _, debrief in batch}
+
+        case_lines: list[str] = [
+            self._prompts.get(lang, "reviewer.label.casesHeader", {"guide": self._case_renderer.guide(lang)})
+        ]
+        if not built_cases:
             case_lines.append(self._prompts.get(lang, "reviewer.label.casesNone"))
-        for pos, plan, debrief in batch:
-            pid = int(pos["id"])
-            plan_ids.append(plan.id)
-            pnl = Decimal(str(pos.get("closedPnl") or pos.get("closed_pnl") or "0"))
-            close_ms = dt_to_ms(pos.get("updatedAt") or pos.get("updated_at"))
-            period_trades[pid] = PeriodTrade(
-                net=pnl,
-                closed_day=sgt_day(close_ms),
-                open_round_from=plan.opened_wake_time,
-                open_round_to=plan.opened_wake_time,
+        else:
+            for grp in CaseFileBuilder.groups(built_cases):
+                play_lbl = grp.play_type or self._prompts.get(lang, "reviewer.label.caseGeneral")
+                case_lines.append(
+                    self._prompts.get(
+                        lang,
+                        "reviewer.label.caseGroup",
+                        {
+                            "play": play_lbl,
+                            "n": len(grp.trades),
+                            "wins": grp.wins,
+                            "net": ExperienceLedger.format_money(grp.net),
+                        },
+                    )
+                )
+                for c in grp.trades:
+                    pid = int(c.pos["id"])
+                    assert c.plan is not None
+                    plan_ids.append(c.plan.id)
+                    debrief = debrief_by_pid[pid]
+                    pnl = c.net if c.net is not None else Decimal("0")
+                    close_ms = dt_to_ms(c.pos.get("updatedAt") or c.pos.get("updated_at"))
+                    period_trades[pid] = PeriodTrade(
+                        net=pnl,
+                        closed_day=sgt_day(close_ms),
+                        open_round_from=c.plan.opened_wake_time,
+                        open_round_to=c.plan.opened_wake_time,
+                    )
+                    parsed_cls = self._parser.debrief_classifies(debrief.reasoning or "") or []
+                    debrief_classifies[pid] = parsed_cls
+                    newer = {
+                        e.id
+                        for e in actives
+                        if e.kind != KIND_FINDING and dt_to_ms(e.created_at) > debrief.wake_time
+                    }
+                    if newer:
+                        gap_allowed[pid] = newer
+
+                    case_lines.append(self._case_renderer.render(c, lang).rstrip("\n"))
+                    after_close = humanize_duration(self._prompts, max(0, debrief.wake_time - close_ms), lang)
+                    case_lines.append(self._prompts.get(lang, "reviewer.label.caseDebrief", {"after": after_close}))
+                    body = self._parser.debrief_body(debrief.reasoning or "")
+                    for line in body.splitlines():
+                        case_lines.append(f"  {line}")
+                    if newer:
+                        ids_text = ", ".join(f"#{eid}" for eid in sorted(newer))
+                        case_lines.append(self._prompts.get(lang, "reviewer.label.caseGap", {"ids": ids_text}))
+
+            replays = [c.replay for c in built_cases if c.replay is not None]
+            if replays:
+                case_lines.append(self._prompts.get(lang, "reviewer.label.caseReplaySummary"))
+                case_lines.append(self._play_stats.replay_lines(replays, lang).rstrip("\n"))
+
+        # Positions held during the window outside this batch
+        in_batch_pids = {int(c.pos["id"]) for c in built_cases}
+        open_positions = (
+            await self._sim.get_all_positions(trader.sim_user_id) if trader.sim_user_id is not None else []
+        )
+        open_pids = {int(p.get("id", -1)) for p in open_positions}
+        held_rows: list[str] = []
+        for p in all_plans:
+            if p.stale or p.position_id is None or p.position_id in in_batch_pids:
+                continue
+            in_win_open = p.opened_wake_time <= to_ms
+            still_in_win = p.closed_wake_time is None or p.closed_wake_time > from_ms
+            if not (in_win_open and still_in_win):
+                continue
+            state_lbl = self._prompts.get(
+                lang,
+                "reviewer.label.heldOpen" if (p.position_id in open_pids or (p.closed_wake_time or 0) > to_ms) else "reviewer.label.heldClosed",
             )
-            parsed_cls = self._parser.debrief_classifies(debrief.reasoning or "") or []
-            debrief_classifies[pid] = parsed_cls
-            body = self._parser.debrief_body(debrief.reasoning or "")
-            case_lines.append(
-                f"[{pid}] {pos.get('symbol')} {pos.get('side')} ({plan.play_type or 'OTHER'}) "
-                f"pnl={ExperienceLedger.format_money(pnl)}\n{body}"
+            entry_lbl = (
+                self._prompts.get(lang, "reviewer.label.heldAverage", {"price": num_str(p.entry_price)})
+                if p.entry_price is not None
+                else ""
             )
+            held_rows.append(
+                self._prompts.get(
+                    lang,
+                    "reviewer.label.heldRow",
+                    {
+                        "id": p.position_id,
+                        "symbol": p.symbol,
+                        "side": p.side,
+                        "play": p.play_type or self._prompts.get(lang, "reviewer.label.caseGeneral"),
+                        "opened": format_sgt_short(p.opened_wake_time),
+                        "entry": entry_lbl,
+                        "state": state_lbl,
+                    },
+                )
+            )
+        if held_rows:
+            case_lines.append(self._prompts.get(lang, "reviewer.label.heldHeader"))
+            case_lines.extend(held_rows)
         cases_block = "\n".join(case_lines)
 
         # 4. Period market OHLC summary for trader's symbols
-        market_lines = ["[Period Market OHLC Summary]"]
+        m_from = max(from_ms, to_ms - 48 * 3_600_000) if from_ms > 0 else to_ms - 48 * 3_600_000
+        market_lines = [self._prompts.get(lang, "reviewer.label.marketHeader")]
         for sym in trader.symbol_list:
+            win = await self._case_builder.market(sym, m_from, to_ms)
+            if win is not None:
+                market_lines.append(
+                    self._prompts.get(
+                        lang,
+                        "reviewer.label.marketRow",
+                        {
+                            "symbol": sym,
+                            "open": num_str(win.open),
+                            "close": num_str(win.close),
+                            "low": num_str(win.low),
+                            "lowAt": format_sgt_short(win.low_at),
+                            "high": num_str(win.high),
+                            "highAt": format_sgt_short(win.high_at),
+                            "range": num_str(win.low_to_high_pct()),
+                        },
+                    )
+                )
+                continue
             if self._market is not None:
-                bars = await self._market.load_klines(sym, "1h", from_ms, to_ms)
+                bars = await self._market.load_klines(sym, "1h", m_from, to_ms)
                 if bars:
                     o = bars[0].open
-                    h = max(b.high for b in bars)
-                    low = min(b.low for b in bars)
-                    c = bars[-1].close
-                    chg = ((c - o) / o * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if o > 0 else Decimal("0")
+                    hi_b = max(bars, key=lambda b: b.high)
+                    lo_b = min(bars, key=lambda b: b.low)
+                    c_px = bars[-1].close
+                    rng = ((hi_b.high - lo_b.low) / lo_b.low * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if lo_b.low > 0 else Decimal("0")
                     market_lines.append(
-                        f"- {sym}: O={decimal_str(o)} H={decimal_str(h)} L={decimal_str(low)} C={decimal_str(c)} ({chg}%)"
+                        self._prompts.get(
+                            lang,
+                            "reviewer.label.marketRow",
+                            {
+                                "symbol": sym,
+                                "open": num_str(o),
+                                "close": num_str(c_px),
+                                "low": num_str(lo_b.low),
+                                "lowAt": format_sgt_short(lo_b.open_time),
+                                "high": num_str(hi_b.high),
+                                "highAt": format_sgt_short(hi_b.open_time),
+                                "range": num_str(rng),
+                            },
+                        )
                     )
                     continue
-            market_lines.append(f"- {sym}: (no bars in window)")
+            market_lines.append(self._prompts.get(lang, "reviewer.label.marketNoBars", {"symbol": sym}))
         market_block = "\n".join(market_lines)
 
         # 5. Watch hit/miss audit
         watches = await self._repo.list_watches_in_window(trader.id, trader.round_no, from_ms, to_ms)
-        watch_lines = ["[Watch Hit/Miss Audit]"]
-        if not watches:
-            watch_lines.append("(none)")
-        for w in watches:
-            hit_str = (
-                f"FIRED @{decimal_str(w.fired_price)}"
-                if w.status == WATCH_STATUS_FIRED
-                else w.status
+        armed_now = await self._repo.list_armed_watches(trader.id, trader.round_no)
+        fired_watches = [w for w in watches if w.status == WATCH_STATUS_FIRED]
+        watched_syms = sorted({w.for_symbol for w in watches})
+        idle_syms = [s for s in trader.symbol_list if s not in watched_syms]
+        sep = self._prompts.get(lang, "reviewer.label.listSep")
+        idle_text = (
+            self._prompts.get(lang, "reviewer.label.watchIdle", {"symbols": sep.join(idle_syms)})
+            if idle_syms
+            else ""
+        )
+        watch_lines = [
+            self._prompts.get(lang, "reviewer.label.watchHeader"),
+            self._prompts.get(
+                lang,
+                "reviewer.label.watchSummary",
+                {
+                    "n": len(watches),
+                    "symbols": sep.join(watched_syms) or self._prompts.get(lang, "reviewer.label.none"),
+                    "hits": len(fired_watches),
+                    "armed": len(armed_now),
+                    "idle": idle_text,
+                },
+            ),
+        ]
+        if fired_watches:
+            recent_decs = await self._repo.list_decisions(
+                trader.id, trader.round_no, limit=100, from_ms=from_ms, kinds=WAKE_KINDS
             )
-            watch_lines.append(
-                f"- #{w.id} {w.symbol} {w.kind} {decimal_str(w.level)} -> {hit_str} | note={w.note}"
-            )
+            dec_by_wake = {d.wake_time: d for d in recent_decs}
+            for w in fired_watches:
+                follow = self._prompts.get(lang, "reviewer.label.watchUnreported")
+                if w.woke_at is not None and w.woke_at in dec_by_wake:
+                    dec = dec_by_wake[w.woke_at]
+                    acts = self._watch_actions(dec.actions_json, w.for_symbol, lang)
+                    sect = self._symbol_section(dec.reasoning, w.for_symbol) or self._prompts.get(lang, "reviewer.label.none")
+                    follow = self._prompts.get(
+                        lang,
+                        "reviewer.label.watchFollowUp",
+                        {
+                            "wokeAt": format_sgt_short(dec.wake_time),
+                            "kind": dec.kind,
+                            "actions": sep.join(acts) if acts else self._prompts.get(lang, "reviewer.label.watchNoAction"),
+                            "written": self._prompts.get(
+                                lang, "reviewer.label.watchWritten", {"time": format_sgt_short(dt_to_ms(dec.created_at) or dec.wake_time)}
+                            ),
+                            "section": sect,
+                        },
+                    )
+                watch_lines.append(
+                    self._prompts.get(
+                        lang,
+                        "reviewer.label.watchHit",
+                        {
+                            "firedAt": format_sgt_short(w.fired_at or 0),
+                            "detail": WatchText.detail(w, w.fired_price, self._prompts, lang),
+                            "note": WatchText.note(w, self._prompts, lang),
+                            "followUp": follow,
+                        },
+                    )
+                )
         watch_block = "\n".join(watch_lines)
 
         # 6. Active Experience Ledger + tallies
-        actives = await self._ledger.active(trader.id, trader.round_no)
-        tallies = await self._ledger.tallies(actives)
-        retired = await self._ledger.retired(trader.id, trader.round_no)
-        ledger_lines = ["[Active Experience Ledger]"]
-        for e in actives:
+        non_findings = [e for e in actives if e.kind != KIND_FINDING]
+        findings = [e for e in actives if e.kind == KIND_FINDING]
+        ledger_lines = [self._prompts.get(lang, "reviewer.label.ledgerHeader", {"n": len(non_findings)})]
+        if not non_findings:
+            ledger_lines.append(self._prompts.get(lang, "reviewer.label.ledgerEmpty"))
+        for e in non_findings:
             t = tallies[e.id]
+            kind_lbl = self._prompts.find(lang, f"trader.label.ledgerKind.{e.kind.lower()}") or e.kind
+            slot_lbl = self._prompts.find(lang, f"reviewer.op.slot.{e.slot.lower()}") or e.slot
+            dir_lbl = self._prompts.find(lang, f"reviewer.op.dir.{e.direction.lower()}") or e.direction
+            play_lbl = e.play_type or (self._prompts.find(lang, "reviewer.op.general") or "GENERAL")
+            if e.kind == "GAP":
+                tally_str = self._prompts.get(lang, "reviewer.label.ledgerTallyGap", {"kept": t.kept, "broken": t.broken})
+            else:
+                misc = (
+                    self._prompts.get(lang, "reviewer.label.ledgerTallyMiscited", {"m": t.miscited})
+                    if getattr(t, "miscited", 0) > 0
+                    else ""
+                )
+                tally_str = self._prompts.get(
+                    lang,
+                    "reviewer.label.ledgerTally",
+                    {
+                        "n": t.under,
+                        "wins": t.wins,
+                        "losses": t.losses,
+                        "net": money_str(t.net),
+                        "days": t.days,
+                        "segN": t.segment_under,
+                        "segNet": money_str(t.segment_net),
+                        "segDays": t.segment_days,
+                        "miscited": misc,
+                    },
+                )
             ledger_lines.append(
-                f"#{e.id} [{e.kind}/{e.slot}/{e.direction}] play={e.play_type or 'GENERAL'} "
-                f"under={t.under} segUnder={t.segment_under} net={ExperienceLedger.format_money(t.net)} "
-                f"kept={t.kept} broken={t.broken} | {e.text}"
+                self._prompts.get(
+                    lang,
+                    "reviewer.label.ledgerRow",
+                    {
+                        "id": e.id,
+                        "kind": kind_lbl,
+                        "slot": slot_lbl,
+                        "dir": dir_lbl,
+                        "play": play_lbl,
+                        "text": e.text,
+                        "tally": tally_str,
+                        "evidence": e.evidence or self._prompts.get(lang, "reviewer.label.none"),
+                    },
+                )
             )
+        if findings:
+            ledger_lines.append(self._prompts.get(lang, "reviewer.label.findingsHeader"))
+            for f in findings:
+                ledger_lines.append(
+                    self._prompts.get(
+                        lang,
+                        "reviewer.label.findingRow",
+                        {
+                            "id": f.id,
+                            "text": f.text,
+                            "evidence": f.evidence or self._prompts.get(lang, "reviewer.label.none"),
+                        },
+                    )
+                )
         if retired:
-            ledger_lines.append("[Retired]")
+            ledger_lines.append(self._prompts.get(lang, "reviewer.label.retiredHeader"))
             for r in retired:
-                ledger_lines.append(f"#{r.id} {r.text} ({r.retire_reason or ''})")
+                ledger_lines.append(
+                    self._prompts.get(
+                        lang,
+                        "reviewer.label.retiredRow",
+                        {"id": r.id, "text": r.text, "reason": r.retire_reason or ""},
+                    )
+                )
         ledger_block = "\n".join(ledger_lines)
-
-        # Gap pairs: entries created after a trade's debrief wake_time
-        gap_allowed: dict[int, set[int]] = {}
-        for pos, _, debrief in batch:
-            pid = int(pos["id"])
-            debrief_at = debrief.wake_time
-            newer = {
-                e.id
-                for e in actives
-                if e.kind != KIND_FINDING and dt_to_ms(e.created_at) > debrief_at
-            }
-            if newer:
-                gap_allowed[pid] = newer
 
         return ReviewMaterial(
             stats_block=stats_block,
@@ -357,6 +580,45 @@ class ReviewMaterialAssembler:
             actives=actives,
             gap_allowed_pairs=gap_allowed,
         )
+
+    def _watch_actions(self, raw_json: str | None, symbol: str, lang: AgentLang) -> list[str]:
+        if not raw_json or not raw_json.strip():
+            return []
+        try:
+            arr = json.loads(raw_json)
+        except Exception:
+            return []
+        if not isinstance(arr, list):
+            return []
+        out: list[str] = []
+        for a in arr:
+            if not isinstance(a, Mapping):
+                continue
+            args = a.get("args") if isinstance(a.get("args"), Mapping) else {}
+            asym = str(args.get("symbol") or "").upper()
+            if asym and asym != symbol.upper():
+                continue
+            tool = str(a.get("tool") or "")
+            st = str(a.get("status") or "ok")
+            if st == "rejected":
+                out.append(self._prompts.get(lang, "reviewer.label.watchRejected", {"tool": tool}))
+            elif st == "error":
+                out.append(self._prompts.get(lang, "reviewer.label.watchFailed", {"tool": tool}))
+            elif st == "not_attempted":
+                out.append(self._prompts.get(lang, "reviewer.label.watchNotAttempted", {"tool": tool}))
+            else:
+                out.append(tool)
+        return out
+
+    def _symbol_section(self, reasoning: str | None, symbol: str) -> str | None:
+        block = self._decision_text.conclusion_block(reasoning)
+        if not block:
+            return None
+        for seg in DecisionText.split_segments(block):
+            if seg.symbol == symbol.upper():
+                collapsed = " ".join(seg.body.strip().split())
+                return collapsed[:240]
+        return None
 
     @staticmethod
     def _max_drawdown_pct(equities: Sequence[Decimal]) -> Decimal:

@@ -10,8 +10,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,9 +31,11 @@ from wiib_agent.devices.protocols import (
     dt_to_ms,
     dumps_json,
     format_sgt,
+    format_sgt_short,
     get_default_prompt_catalog,
     now_ms,
 )
+from wiib_agent.learning.case_files import CaseFileBuilder, CaseFileRenderer
 from wiib_agent.learning.experience_ledger import (
     KIND_FINDING,
     ExperienceLedger,
@@ -42,14 +45,19 @@ from wiib_agent.trader.live_hub import WakeTrace
 from wiib_agent.trader.models import (
     DECISION_STATUS_ERROR,
     DECISION_STATUS_OK,
+    DECISION_STATUS_SKIPPED,
     KIND_DEBRIEF,
+    KIND_PRESET,
     PLAN_STATUS_CLOSED,
+    WAKE_KINDS,
     AiTraderDecisionRecord,
     AiTraderPlanRecord,
     AiTraderRecord,
+    infer_close_manner,
 )
 from wiib_agent.trader.service import reconcile_trader_plans
 from wiib_agent.trader.store import TraderRepository
+from wiib_agent.trader.wake_context import DecisionText
 from wiib_common.enums import AgentLang
 
 logger = logging.getLogger(__name__)
@@ -120,6 +128,7 @@ class DebriefRunner:
         running: RunningDebriefs | None = None,
         timeout_seconds: int = TIMEOUT_SECONDS,
         clock_ms: Callable[[], int] = now_ms,
+        market_data: Any | None = None,
     ) -> None:
         self._repo = repo
         self._sim = sim_client
@@ -133,6 +142,9 @@ class DebriefRunner:
         self._running = running or RunningDebriefs()
         self.timeout_seconds = timeout_seconds
         self._clock_ms = clock_ms
+        self._case_builder = CaseFileBuilder(market_data)
+        self._case_renderer = CaseFileRenderer(self._prompts)
+        self._decision_text = DecisionText(self._prompts)
 
     @classmethod
     def due_at(cls, close_ms: int) -> int:
@@ -271,7 +283,7 @@ class DebriefRunner:
         try:
             actives = [e for e in await self._ledger.active(trader.id, trader.round_no) if e.kind != KIND_FINDING]
             system_prompt = self._prompts.get(lang, "debrief.system")
-            user_prompt = self._build_user_prompt(trader, pos, due.plan, actives, start, lang)
+            user_prompt = await self._build_user_prompt(trader, pos, due.plan, actives, start, lang)
             trace.prompt(system_prompt, user_prompt)
 
             endpoint = await self._llm_factory.resolve_endpoint(trader.user_id, endpoint_id=trader.llm_endpoint_id)
@@ -354,7 +366,7 @@ class DebriefRunner:
         decision.trace_json = trace.to_json()
         return decision
 
-    def _build_user_prompt(
+    async def _build_user_prompt(
         self,
         trader: AiTraderRecord,
         pos: dict[str, Any],
@@ -384,24 +396,223 @@ class DebriefRunner:
             if (trader.custom_prompt and trader.custom_prompt.strip())
             else self._prompts.get(lang, "debrief.label.ownerInstructionsEmpty")
         )
-        facts = (
-            f"[{pos.get('id')}] {pos.get('symbol')} {pos.get('side')} playType={plan.play_type or 'OTHER'} "
-            f"entry={pos.get('entryPrice') or pos.get('entry_price')} "
-            f"close={pos.get('closedPrice') or pos.get('closed_price')} "
-            f"pnl={pos.get('closedPnl') or pos.get('closed_pnl')}\n"
-            f"Invalidation: {plan.invalidation_condition}"
-        )
-        ledger_lines = "\n".join(f"#{e.id} [{e.kind}/{e.direction}] {e.text}" for e in actives) or "(empty)"
+        trade_case = await self._case_builder.build(pos, plan)
+        facts_header = self._prompts.get(lang, "debrief.label.factsHeader", {"guide": self._case_renderer.guide(lang)})
+        facts_block = f"{facts_header}\n{self._case_renderer.render(trade_case, lang)}"
+        rounds_block, open_cited = await self._rounds_block(trader, pos, plan, open_ms, close_ms, lang)
+
+        if not actives:
+            ledger_lines = [self._prompts.get(lang, "debrief.label.ledgerEmpty")]
+        else:
+            ledger_lines = [self._prompts.get(lang, "debrief.label.ledgerHeader", {"n": len(actives)})]
+            for e in actives:
+                kind_lbl = self._prompts.find(lang, f"trader.label.ledgerKind.{e.kind.lower()}") or e.kind
+                slot_lbl = self._prompts.find(lang, f"reviewer.op.slot.{e.slot.lower()}") or e.slot
+                dir_lbl = self._prompts.find(lang, f"reviewer.op.dir.{e.direction.lower()}") or e.direction
+                play_lbl = e.play_type or (self._prompts.find(lang, "reviewer.op.general") or "GENERAL")
+                ledger_lines.append(
+                    self._prompts.get(
+                        lang,
+                        "debrief.label.ledgerRow",
+                        {
+                            "id": e.id,
+                            "kind": kind_lbl,
+                            "slot": slot_lbl,
+                            "dir": dir_lbl,
+                            "play": play_lbl,
+                            "text": e.text,
+                        },
+                    )
+                )
+        if open_cited:
+            ids_str = ", ".join(f"#{i}" for i in sorted(open_cited))
+            ledger_lines.append(self._prompts.get(lang, "debrief.label.cited", {"ids": ids_str}))
+        else:
+            ledger_lines.append(self._prompts.get(lang, "debrief.label.citedNone"))
+
         return "\n\n".join(
             [
                 subject,
                 f"{self._prompts.get(lang, 'debrief.label.ownerInstructions')}\n{owner_block}",
-                facts,
-                f"[Active Ledger]\n{ledger_lines}",
+                facts_block,
+                rounds_block,
+                "\n".join(ledger_lines),
                 self._prompts.get(lang, "debrief.label.closing"),
                 self._prompts.get(lang, "debrief.label.outputLanguage"),
             ]
         )
+
+    @staticmethod
+    def _span_of(d: AiTraderDecisionRecord) -> tuple[int, int]:
+        if d.latency_ms is None:
+            return d.wake_time, d.wake_time
+        end = dt_to_ms(d.created_at) or d.wake_time
+        return end - d.latency_ms, end
+
+    async def _rounds_block(
+        self,
+        trader: AiTraderRecord,
+        pos: dict[str, Any],
+        plan: AiTraderPlanRecord,
+        open_ms: int,
+        close_ms: int,
+        lang: AgentLang,
+    ) -> tuple[str, set[int]]:
+        sym = str(pos.get("symbol", "")).upper()
+        from_ms = min(plan.opened_wake_time, open_ms) - 3_600_000
+        rows = await self._repo.list_decisions(
+            trader.id,
+            trader.round_no,
+            limit=100,
+            from_ms=from_ms,
+            kinds=[*WAKE_KINDS, KIND_PRESET],
+        )
+        scoped = [
+            d
+            for d in rows
+            if d.status != DECISION_STATUS_SKIPPED and (d.symbol is None or d.symbol.upper() == sym)
+        ]
+        scoped.sort(key=lambda d: (self._span_of(d)[0], d.id))
+        after_close = [d for d in scoped if d.kind in WAKE_KINDS and self._span_of(d)[0] > close_ms]
+        until_ms = self._span_of(after_close[0])[0] if after_close else close_ms
+        selected = [d for d in scoped if self._span_of(d)[0] <= until_ms and self._span_of(d)[1] >= min(plan.opened_wake_time, open_ms)]
+
+        header = self._prompts.get(lang, "debrief.label.roundsHeader")
+        if not selected:
+            return f"{header}\n{self._prompts.get(lang, 'debrief.label.roundsNone')}\n", set()
+
+        manner = self._prompts.find(lang, f"reviewer.label.closeManner.{infer_close_manner(pos)}") or infer_close_manner(pos)
+        closed_mark = self._prompts.get(
+            lang, "debrief.label.closedMark", {"time": format_sgt_short(close_ms), "manner": manner}
+        )
+        spans = [self._span_of(d) for d in selected]
+        parts: list[str] = [header]
+        closed_emitted = False
+        open_cited: set[int] = set()
+        no_action = self._prompts.get(lang, "debrief.label.noAction")
+        sep = self._prompts.get(lang, "debrief.label.listSep")
+
+        for idx, d in enumerate(selected):
+            span_from, span_to = spans[idx]
+            if not closed_emitted and span_from > close_ms:
+                parts.append(closed_mark)
+                closed_emitted = True
+            overlaps = [
+                str(j + 1)
+                for j, (sf, st) in enumerate(spans)
+                if j != idx and span_from < st and sf < span_to
+            ]
+            kind_lbl = self._prompts.find(lang, f"debrief.label.kind.{d.kind.lower()}") or d.kind
+            if d.status != DECISION_STATUS_OK:
+                kind_lbl = f"{kind_lbl}/{d.status}"
+            time_str = format_sgt_short(span_from) if span_from == span_to else f"{format_sgt_short(span_from)}–{format_sgt_short(span_to)}"
+            scope_str = self._prompts.get(lang, "debrief.label.roundScope", {"symbol": d.symbol}) if d.symbol else ""
+            overlap_str = self._prompts.get(lang, "debrief.label.roundOverlap", {"nos": sep.join(overlaps)}) if overlaps else ""
+            title = self._prompts.get(
+                lang,
+                "debrief.label.roundTitle",
+                {
+                    "no": idx + 1,
+                    "total": len(selected),
+                    "id": d.id,
+                    "time": time_str,
+                    "kind": kind_lbl,
+                    "scope": scope_str,
+                    "overlap": overlap_str,
+                },
+            )
+            r_lines = [title]
+            trace_obj = None
+            if d.trace_json:
+                try:
+                    trace_obj = json.loads(d.trace_json)
+                except Exception:
+                    trace_obj = None
+            if isinstance(trace_obj, Mapping):
+                opening = str(trace_obj.get("prompt", {}).get("instruction") or "") if isinstance(trace_obj.get("prompt"), Mapping) else ""
+                if opening:
+                    r_lines.append(self._prompts.get(lang, "debrief.label.roundOpening"))
+                    r_lines.append(opening[:600])
+
+            actions = self._round_actions(d.actions_json, sym, lang)
+            r_lines.append(self._prompts.get(lang, "debrief.label.roundActions"))
+            r_lines.append("\n".join(actions) if actions else no_action)
+
+            if d.latency_ms is not None and span_from <= close_ms <= span_to:
+                r_lines.append(
+                    self._prompts.get(
+                        lang,
+                        "debrief.label.closedMidRound",
+                        {
+                            "time": format_sgt_short(close_ms),
+                            "manner": manner,
+                            "from": format_sgt_short(span_from),
+                            "to": format_sgt_short(span_to),
+                        },
+                    )
+                )
+
+            if d.reasoning and d.reasoning.strip():
+                conc = self._decision_text.locate_conclusion(d.reasoning, lang)
+                body = d.reasoning[: conc.index].strip() if conc is not None else d.reasoning.strip()
+                if body:
+                    part_lbl = self._prompts.get(lang, "debrief.label.beforeConclusion") if conc is not None else ""
+                    r_lines.append(self._prompts.get(lang, "debrief.label.wholeText", {"part": part_lbl}))
+                    r_lines.append(body)
+                if conc is not None:
+                    conc_body = conc.body(d.reasoning)
+                    intro = DecisionText.intro(conc_body)
+                    if intro:
+                        r_lines.append(self._prompts.get(lang, "debrief.label.roundOverall"))
+                        r_lines.append(intro)
+                    seg = next((s for s in DecisionText.split_segments(conc_body) if s.symbol == sym), None)
+                    r_lines.append(self._prompts.get(lang, "debrief.label.roundSymbol", {"symbol": sym}))
+                    if seg is not None:
+                        r_lines.append(seg.body.strip())
+                    else:
+                        r_lines.append(self._prompts.get(lang, "debrief.label.symbolAbsent"))
+                if d.wake_time == plan.opened_wake_time and d.reasoning:
+                    open_cited.update(DecisionText.ledger_refs(d.reasoning))
+
+            parts.append("\n".join(r_lines))
+        if not closed_emitted:
+            parts.append(closed_mark)
+        return "\n\n".join(parts) + "\n", open_cited
+
+    def _round_actions(self, raw_json: str | None, symbol: str, lang: AgentLang) -> list[str]:
+        if not raw_json or not raw_json.strip():
+            return []
+        try:
+            arr = json.loads(raw_json)
+        except Exception:
+            return []
+        if not isinstance(arr, list):
+            return []
+        out: list[str] = []
+        for a in arr:
+            if not isinstance(a, Mapping):
+                continue
+            args = a.get("args") if isinstance(a.get("args"), Mapping) else {}
+            asym = str(args.get("symbol") or "").upper()
+            if asym and asym != symbol:
+                continue
+            tool = str(a.get("tool") or "")
+            if tool not in (
+                "open_position",
+                "close_position",
+                "reverse_position",
+                "set_stop_loss",
+                "set_take_profit",
+                "cancel_order",
+                "write_plan",
+                "set_watch",
+            ):
+                continue
+            status = str(a.get("status") or "ok")
+            at_val = a.get("at")
+            t_prefix = f"{format_sgt_short(int(at_val))} " if isinstance(at_val, (int, float)) else ""
+            out.append(f"- {t_prefix}{tool} [{status}] {self._prompts.get(lang, 'debrief.label.actionArgs')}{json.dumps(args, ensure_ascii=False)}")
+        return out
 
     def _default_readonly_tools(self, trader: AiTraderRecord) -> list[ToolDef]:
         """Fallback read-only tool stubs when no external `ToolBuilderProtocol` is supplied."""

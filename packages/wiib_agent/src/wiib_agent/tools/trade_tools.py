@@ -688,6 +688,23 @@ class AccountGate:
         return [c for c in self._recent if c.by is not not_by]
 
 
+class AccountGates:
+    """Registry holding one shared `AccountGate` per `trader_id`."""
+
+    def __init__(self) -> None:
+        self._gates: dict[int, AccountGate] = {}
+
+    def of(self, trader_id: int) -> AccountGate:
+        gate = self._gates.get(trader_id)
+        if gate is None:
+            gate = AccountGate()
+            self._gates[trader_id] = gate
+        return gate
+
+    def forget(self, trader_id: int) -> None:
+        self._gates.pop(trader_id, None)
+
+
 @dataclass(frozen=True, slots=True)
 class CoinView:
     positions: str
@@ -994,6 +1011,8 @@ class TraderPlanStoreProtocol(Protocol):
         order_group: str | None,
         covers_plan: bool,
         lang: AgentLang,
+        entry_ctx_json: str | None = None,
+        entries_json: str | None = None,
     ) -> None: ...
     async def revise_plan(
         self,
@@ -1095,6 +1114,7 @@ class TradeTools:
         opening_allowed: Callable[[str], bool] | None = None,
         prompts: PromptCatalog | None = None,
         messages: MessageCatalog | None = None,
+        entry_context_fn: Callable[[str, str, Decimal, Decimal, int, int], Awaitable[str | None]] | None = None,
     ) -> None:
         self.sim = sim
         self.sim_user_id = sim_user_id
@@ -1108,6 +1128,7 @@ class TradeTools:
         self.opening_allowed = opening_allowed or (lambda _sym: True)
         self.prompts = prompts or get_prompt_catalog()
         self.messages = messages or get_message_catalog()
+        self._entry_context_fn = entry_context_fn
         self.seen = SeenAccount()
         self._touched: list[str] = []
         self._actions: list[dict[str, Any]] = []
@@ -1566,6 +1587,48 @@ class TradeTools:
                 error = reason
 
         if status != TradeActions.REJECTED:
+            entry_ctx_json: str | None = None
+            order_type = (
+                "LADDER"
+                if len(req.entries) > 1
+                else ("MARKET" if req.entries[0].limit_price is None else "LIMIT")
+            )
+            if self._entry_context_fn is not None and req.stop_loss_price is not None:
+                try:
+                    entry_ctx_json = await self._entry_context_fn(
+                        req.symbol,
+                        order_type,
+                        entry_ref,
+                        req.stop_loss_price,
+                        req.leverage,
+                        int(time.time() * 1000),
+                    )
+                except Exception as exc:
+                    logger.warning("[TradeTools] EntryContext capture failed: %s", exc)
+
+            entries_payload: list[dict[str, Any]] = []
+            for idx, placed in enumerate(placed_orders):
+                entry_spec = limits_first[idx]
+                placed_status = "FILLED" if placed.status.upper() == "FILLED" else "PENDING"
+                entries_payload.append(
+                    {
+                        "orderId": placed.order_id,
+                        "limitPrice": float(entry_spec.limit_price) if entry_spec.limit_price is not None else None,
+                        "quantity": float(entry_spec.quantity),
+                        "stop": float(req.stop_loss_price) if req.stop_loss_price is not None else None,
+                        "targets": [tp.to_dict() for tp in req.take_profits],
+                        "status": placed_status,
+                        "filledPrice": float(placed.filled_price)
+                        if getattr(placed, "filled_price", None) is not None
+                        else None,
+                        "fee": float(placed.fee) if getattr(placed, "fee", None) is not None else None,
+                        "placedAt": self.ctx.wake_time,
+                        "closedAt": self.ctx.wake_time if placed_status == "FILLED" else None,
+                        "add": bool(covers_plan),
+                    }
+                )
+            entries_json_str = json.dumps(entries_payload, ensure_ascii=False, separators=(",", ":")) if entries_payload else None
+
             try:
                 await self.plan_store.save_plan(
                     trader_id=self.ctx.trader_id,
@@ -1583,6 +1646,8 @@ class TradeTools:
                     order_group=group_id,
                     covers_plan=covers_plan,
                     lang=self.ctx.lang,
+                    entry_ctx_json=entry_ctx_json,
+                    entries_json=entries_json_str,
                 )
             except Exception as exc:
                 logger.warning("[TradeTools] Failed persisting plan: %s", exc)

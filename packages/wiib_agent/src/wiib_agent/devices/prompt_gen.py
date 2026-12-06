@@ -103,7 +103,7 @@ class PromptGenFacts:
         *,
         template_preview_fn: Callable[[AgentLang, str, str, TraderSpec, str | None], str] | None = None,
         default_instructions_fn: Callable[[AgentLang], str] | None = None,
-        trader_max_model_calls: int = 16,
+        trader_max_model_calls: int = 12,
     ) -> None:
         self._prompts = prompts or get_default_prompt_catalog()
         self._template_preview_fn = template_preview_fn

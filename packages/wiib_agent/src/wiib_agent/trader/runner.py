@@ -653,6 +653,7 @@ class TraderWakeupRunner:
         market_data: Any | None = None,
         econ_repo: Any | None = None,
         prompt_assembler: Any | None = None,
+        account_gates: Any | None = None,
     ) -> None:
         self._repo = repo
         self._sim = sim_client
@@ -671,6 +672,7 @@ class TraderWakeupRunner:
         self._market = market_data
         self._econ_repo = econ_repo
         self._prompt_assembler = prompt_assembler
+        self._account_gates = account_gates
         self._trigger_text = TriggerText(self._prompts)
         self._decision_text = DecisionText(self._prompts)
         self._observation = WakeObservation(
@@ -871,6 +873,8 @@ class TraderWakeupRunner:
             run.prompt(system_prompt, opening)
 
             tools: list[ToolDef] = []
+            latest_armed = await self._repo.list_armed_watches(trader.id, trader.round_no)
+            opening_action_no = self._account_gates.of(trader.id).last_no if self._account_gates is not None else 0
             if self._tool_builder is not None:
                 tools = self._tool_builder.build_trader_tools(
                     {
@@ -882,6 +886,10 @@ class TraderWakeupRunner:
                         "opening_allowed": flow.opening_allowed,
                         "only_symbol": rnd.scope.symbol,
                         "include_web_search": web_search,
+                        "opening_positions": positions,
+                        "opening_orders": pending_orders,
+                        "opening_armed": latest_armed,
+                        "opening_action_no": opening_action_no,
                     }
                 )
 
@@ -908,7 +916,6 @@ class TraderWakeupRunner:
             latest_positions = list(positions)
             latest_orders = list(pending_orders)
             latest_live_plans = list(live_plans)
-            latest_armed = await self._repo.list_armed_watches(trader.id, trader.round_no)
 
             def _sync_coin_state(sym: str) -> str | None:
                 try:
@@ -1060,6 +1067,8 @@ class TraderWakeupRunner:
                 if (flow.final_stage_only and stage_texts)
                 else "\n\n".join(stage_texts)
             )
+            if not reasoning.strip() and actions_log:
+                reasoning = self._prompts.get(lang, "trader.wake.noReasoning")
             decision.reasoning = reasoning
             decision.actions_json = dumps_json(actions_log)
             decision.tool_calls = len(actions_log)
@@ -1208,12 +1217,14 @@ class TraderScheduler:
         messages: MessageCatalog | None = None,
         *,
         clock_ms: Callable[[], int] = now_ms,
+        econ_gate: Any | None = None,
     ) -> None:
         self._repo = repo
         self._runner = runner
         self._watch_sentinel = watch_sentinel
         self._messages = messages or get_message_catalog()
         self._clock_ms = clock_ms
+        self._econ_gate = econ_gate
         self._desks = TraderDesks()
         self._fired_boundary: dict[int, int] = {}
         self._open = True
@@ -1295,6 +1306,8 @@ class TraderScheduler:
         for ic in WakeIntervals.CODES:
             boundary = self.boundary_of(event.close_time, ic)
             if boundary > 0:
+                if self._econ_gate is not None:
+                    await self._econ_gate.wait_released(boundary)
                 await self._fire_interval(ic, boundary)
         for trig in hits:
             await self.dispatch(trig.watch.trader_id, trig)

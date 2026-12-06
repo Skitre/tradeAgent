@@ -67,6 +67,7 @@ from wiib_agent.devices import (
     BehaviorDataCollector,
     InMemoryPromptGenStore,
     PgPromptGenStore,
+    PromptGenFacts,
     PromptGenService,
     ReplayCoachService,
     create_prompt_gen_router,
@@ -106,6 +107,7 @@ from wiib_agent.learning import (
     ReviewRunner,
     ReviewScheduler,
 )
+from wiib_agent.learning.case_files import CaseFileBuilder
 from wiib_agent.llm import (
     ByokModelBuilder,
     LlmClient,
@@ -145,7 +147,7 @@ from wiib_agent.tools import (
     WakeCtx,
     WorkbenchTools,
 )
-from wiib_agent.tools.trade_tools import TradeGuard
+from wiib_agent.tools.trade_tools import AccountGates, TradeGuard
 from wiib_agent.tools.trade_tools import TraderSpec as CoreTraderSpec
 from wiib_agent.trader import (
     AiTraderPlanRecord,
@@ -168,6 +170,13 @@ from wiib_agent.trader import (
     VolatilitySentinel,
     WatchSentinel,
     create_trader_router,
+)
+from wiib_agent.trader.runner import MAX_MODEL_CALLS
+from wiib_agent.trader.wake_context import (
+    EconCalendarGate,
+    EntryContextCapturer,
+    PlayStatsAssembler,
+    pair_closed_positions,
 )
 from wiib_common.auth import InternalApiMiddleware
 from wiib_common.config import Settings, get_settings
@@ -898,6 +907,8 @@ class _TraderPlanStoreAdapter:
         order_group: str | None,
         covers_plan: bool,
         lang: AgentLang,
+        entry_ctx_json: str | None = None,
+        entries_json: str | None = None,
     ) -> None:
         del lang
         existing = await self._repo.get_live_plan(trader_id, round_no, symbol, side)
@@ -931,6 +942,8 @@ class _TraderPlanStoreAdapter:
             opened_wake_time=opened_wake_time,
             position_id=position_id,
             order_group=order_group,
+            entry_ctx_json=entry_ctx_json,
+            entries_json=entries_json,
         )
         await self._repo.insert_plan(plan)
 
@@ -1320,6 +1333,8 @@ class CoreToolBuilderBridge:
         econ_repo: Any,
         llm_factory: CoreLlmClientFactory,
         prompts: PromptCatalogProtocol,
+        account_gates: AccountGates | None = None,
+        entry_context: EntryContextCapturer | None = None,
     ) -> None:
         self.tool_registry = tool_registry
         self._market = market_bridge
@@ -1329,6 +1344,8 @@ class CoreToolBuilderBridge:
         self._econ_repo = econ_repo
         self._llm_factory = llm_factory
         self._prompts = prompts
+        self._account_gates = account_gates or AccountGates()
+        self._entry_context = entry_context
         # Late-bound references set by AgentRuntime once services are constructed
         self.trader_service: TraderService | None = None
         self.deep_analysis: DeepAnalysisService | None = None
@@ -1391,10 +1408,47 @@ class CoreToolBuilderBridge:
             plan_store=_TraderPlanStoreAdapter(self._trader_repo),
             watch_store=_TraderWatchStoreAdapter(self._trader_repo),
             ctx=ctx,
-            gate=AccountGate(),
+            gate=self._account_gates.of(trader.id),
             opening_allowed=opening_allowed,
             prompts=self.tool_registry.catalog,
+            entry_context_fn=self._entry_context.capture if self._entry_context is not None else None,
         )
+        opening_positions = context.get("opening_positions")
+        opening_orders = context.get("opening_orders")
+        opening_armed = context.get("opening_armed")
+        if opening_positions is not None or opening_orders is not None or opening_armed is not None:
+            try:
+                from wiib_common.schemas import FuturesOrderResponse, FuturesPositionDTO
+
+                pos_dtos = [
+                    p if isinstance(p, FuturesPositionDTO) else FuturesPositionDTO.model_validate(p)
+                    for p in (opening_positions or ())
+                ]
+                ord_dtos = [
+                    o if isinstance(o, FuturesOrderResponse) else FuturesOrderResponse.model_validate(o)
+                    for o in (opening_orders or ())
+                ]
+                watch_dtos = [
+                    ArmedWatchRecord(
+                        symbol=w.symbol,
+                        for_symbol=w.for_symbol,
+                        kind=w.kind,
+                        level=w.level,
+                        period=w.period,
+                        at_time=w.at_time,
+                        note=w.note,
+                        action_json=w.action_json,
+                    )
+                    for w in (opening_armed or ())
+                ]
+                trade_tools.see_opening(
+                    pos_dtos,
+                    ord_dtos,
+                    watch_dtos,
+                    int(context.get("opening_action_no") or 0),
+                )
+            except Exception as exc:
+                logger.warning("[CoreToolBuilderBridge] see_opening hydrate failed: %s", exc)
         data_tools = self._data_tools(lang)
         core_defs = self.tool_registry.for_trader(
             lang,
@@ -1661,6 +1715,9 @@ class AgentRuntime:
         self.trader_repo: TraderRepository = (
             PgTraderRepository(self.db) if self._use_pg_repos else InMemoryTraderRepository()
         )
+        self.account_gates = AccountGates()
+        self.entry_context = EntryContextCapturer(market_data=self.market_bridge, econ_repo=self.econ_repo)
+        self.econ_gate = EconCalendarGate(econ_repo=self.econ_repo)
         self.tool_builder = CoreToolBuilderBridge(
             tool_registry=self.tool_registry,
             market_bridge=self.market_bridge,
@@ -1670,6 +1727,8 @@ class AgentRuntime:
             econ_repo=self.econ_repo,
             llm_factory=self.llm_factory,
             prompts=self.prompts,
+            account_gates=self.account_gates,
+            entry_context=self.entry_context,
         )
 
         # ---- Devices 1, 2, 3: Autonomous Trader, Debrief, Review & ExperienceLedger ----
@@ -1701,6 +1760,7 @@ class AgentRuntime:
             market_data=self.market_bridge,
             econ_repo=self.econ_repo,
             prompt_assembler=self.trader_prompt_assembler,
+            account_gates=self.account_gates,
         )
         self.watch_sentinel = WatchSentinel(
             self.trader_repo,
@@ -1712,6 +1772,7 @@ class AgentRuntime:
             self.trader_wakeup_runner,
             watch_sentinel=self.watch_sentinel,
             messages=self.messages,
+            econ_gate=self.econ_gate,
         )
         self.volatility_sentinel = VolatilitySentinel(
             self.trader_repo,
@@ -1741,6 +1802,7 @@ class AgentRuntime:
             tool_builder=self.tool_builder,
             prompts=self.prompts,
             lang_resolver=self.lang_resolver,
+            market_data=self.market_bridge,
         )
         self.review_assembler = ReviewMaterialAssembler(
             self.trader_repo,
@@ -1864,15 +1926,23 @@ class AgentRuntime:
         )
 
         prompt_gen_store = PgPromptGenStore(self.db) if self._use_pg_repos else InMemoryPromptGenStore()
+        prompt_gen_facts = PromptGenFacts(
+            prompts=self.prompts,
+            template_preview_fn=self.trader_prompt_assembler.template_preview,
+            default_instructions_fn=self.trader_prompt_assembler.default_instructions,
+            trader_max_model_calls=MAX_MODEL_CALLS,
+        )
         self.prompt_gen_service = PromptGenService(
             self.llm_factory,
             store=prompt_gen_store,
+            facts=prompt_gen_facts,
             react_loop=self.react_loop,
             concurrency_gate=self.concurrency_gate,
             prompts=self.prompts,
             lang_resolver=self.lang_resolver,
             trader_lookup=self.trader_service,
             extra_tools_fn=self.tool_builder.build_prompt_gen_trader_query_tools,
+            play_stats_fn=self._build_promptgen_play_stats,
         )
         self.replay_coach_service = ReplayCoachService(
             self.llm_factory,
@@ -1889,6 +1959,25 @@ class AgentRuntime:
 
     def _build_trader_system_prompt(self, trader: AiTraderRecord, lang: AgentLang) -> str:
         return self.trader_prompt_assembler.assemble(trader, lang)
+
+    async def _build_promptgen_play_stats(self, trader: AiTraderRecord, lang: AgentLang) -> str | None:
+        if trader.sim_user_id is None:
+            return None
+        try:
+            closed = await self.sim_bridge.get_closed_positions(trader.sim_user_id, limit=PlayStatsAssembler.FETCH_LIMIT)
+            if not closed:
+                return None
+            plans = await self.trader_repo.list_plans(trader.id, trader.round_no)
+            if not pair_closed_positions(closed, plans):
+                return None
+            return await PlayStatsAssembler(self.prompts).assemble_with_replay(
+                closed,
+                plans,
+                CaseFileBuilder(self.market_bridge),
+                lang,
+            )
+        except Exception:
+            return None
 
     async def _dispatch_trader_trigger(self, trader_id: int, trigger: Any) -> None:
         await self.trader_scheduler.dispatch(trader_id, trigger)

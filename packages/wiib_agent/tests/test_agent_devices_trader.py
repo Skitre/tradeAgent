@@ -1627,3 +1627,383 @@ async def test_play_stats_econ_calendar_and_runner_full_openings() -> None:
     assert "ETHUSDT LONG position" in single_opening
     assert "BTCUSDT mark price 61000" in single_opening
     assert "volatility alert on this symbol" in single_opening
+
+
+@pytest.mark.asyncio
+async def test_account_gates_see_opening_entry_context_and_econ_gate() -> None:
+    from wiib_agent.devices.protocols import get_default_prompt_catalog
+    from wiib_agent.tools.trade_tools import (
+        AccountGates,
+        ArmedWatchRecord,
+        FuturesOrderResponse,
+        FuturesPositionDTO,
+        SlTpItem,
+        TradeTools,
+        WakeCtx,
+    )
+    from wiib_agent.trader.wake_context import EconCalendarGate, EntryContextCapturer
+
+    gates = AccountGates()
+    g1 = gates.of(10)
+    g2 = gates.of(10)
+    g3 = gates.of(20)
+    assert g1 is g2 and g1 is not g3
+    gates.forget(10)
+    assert gates.of(10) is not g1
+
+    class _SimDTO:
+        def __init__(self) -> None:
+            self.positions: list[FuturesPositionDTO] = []
+            self.orders: list[FuturesOrderResponse] = []
+            self.opened: list[dict[str, Any]] = []
+
+        async def get_equity(self, user_id: int) -> Decimal:
+            return Decimal("10000")
+
+        async def get_balance_detail(self, user_id: int) -> dict[str, Any]:
+            return {"equity": Decimal("10000"), "available": Decimal("9000"), "balance": Decimal("10000")}
+
+        async def get_all_positions(self, user_id: int) -> list[FuturesPositionDTO]:
+            return list(self.positions)
+
+        async def get_pending_orders(self, user_id: int, symbol: str | None = None) -> list[FuturesOrderResponse]:
+            return list(self.orders)
+
+        async def get_brackets(self, symbols: Sequence[str]) -> dict[str, list[Any]]:
+            return {}
+
+        async def open_position(self, user_id: int, req: Any) -> FuturesOrderResponse:
+            self.opened.append({"symbol": req.symbol, "side": req.side, "type": req.order_type})
+            return FuturesOrderResponse(
+                order_id=888,
+                user_id=user_id,
+                position_id=777,
+                symbol=req.symbol,
+                order_side=req.side,
+                order_type=req.order_type,
+                quantity=req.quantity,
+                leverage=req.leverage,
+                status="FILLED",
+                filled_price=Decimal("61000"),
+                commission=Decimal("1.5"),
+            )
+
+        async def set_stop_loss(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        async def set_take_profit(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        async def set_order_protection(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        async def close_position(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        async def cancel_order(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+    class _PlanStore:
+        def __init__(self) -> None:
+            self.saved: list[dict[str, Any]] = []
+
+        async def save_plan(self, **kwargs: Any) -> int:
+            self.saved.append(kwargs)
+            return 1
+
+        async def has_live_plan(self, trader_id: int, symbol: str) -> bool:
+            return False
+
+        async def revise_plan(self, **kwargs: Any) -> None:
+            return None
+
+        async def cancel_entries(self, **kwargs: Any) -> None:
+            return None
+
+        async def get_live_order_group(self, trader_id: int, symbol: str) -> str | None:
+            return None
+
+    armed_watch = ArmedWatchRecord(symbol="BTCUSDT", for_symbol="BTCUSDT", kind=WATCH_TOUCH_ABOVE, level=Decimal("62000"), note="watch 62k")
+
+    class _WatchStore:
+        async def armed(self, trader_id: int, round_no: int) -> list[ArmedWatchRecord]:
+            return [armed_watch]
+
+        async def replace(self, *args: Any, **kwargs: Any) -> list[int]:
+            return []
+
+    class _FakeEcon:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def list_events(self, from_ms: int, to_ms: int, *, min_importance: int = 2) -> list[dict[str, Any]]:
+            self.calls += 1
+            return [{"title": "US CPI YoY", "country": "US", "importance": 3, "timeMs": to_ms - 60_000, "actual": None if self.calls == 1 else "3.1%"}]
+
+    class _CapMarket:
+        async def load_klines(self, symbol: str, interval: str, from_ms: int, to_ms: int) -> list[KlineBarData]:
+            return [
+                KlineBarData(
+                    symbol=symbol,
+                    interval=interval,
+                    open_time=from_ms + i * 300_000,
+                    open=Decimal("60000") + Decimal(i * 10),
+                    high=Decimal("60500") + Decimal(i * 10),
+                    low=Decimal("59800") + Decimal(i * 10),
+                    close=Decimal("60200") + Decimal(i * 10),
+                    volume=Decimal("100"),
+                    close_time=from_ms + (i + 1) * 300_000 - 1,
+                )
+                for i in range(40)
+            ]
+
+    capturer = EntryContextCapturer(market_data=_CapMarket(), econ_repo=_FakeEcon())
+    now_t = int(datetime.now(tz=SGT).timestamp() * 1000)
+    ctx_json = await capturer.capture("BTCUSDT", "MARKET", Decimal("61000"), Decimal("59500"), 5, now_t)
+    ctx_obj = json.loads(ctx_json)
+    assert ctx_obj["orderType"] == "MARKET"
+    assert ctx_obj["leverage"] == 5
+
+    sim_dto = _SimDTO()
+    plan_store = _PlanStore()
+    tools = TradeTools(
+        sim=sim_dto,  # type: ignore[arg-type]
+        sim_user_id=101,
+        symbol_whitelist={"BTCUSDT"},
+        mark_price=lambda _s: asyncio.sleep(0, result=Decimal("61000")),
+        plan_store=plan_store,  # type: ignore[arg-type]
+        watch_store=_WatchStore(),  # type: ignore[arg-type]
+        ctx=WakeCtx(
+            trader_id=10,
+            round_no=1,
+            interval="1h",
+            wake_time=now_t,
+            deadline_ms=now_t + 300_000,
+            risk=TraderSpec(name="Test", symbols=["BTCUSDT"], interval="1h", instructions="Test"),
+            lang=AgentLang.EN,
+        ),
+        gate=gates.of(10),
+        prompts=get_default_prompt_catalog(),
+        entry_context_fn=capturer.capture,
+    )
+    opening_pos = FuturesPositionDTO(
+        id=31,
+        user_id=101,
+        symbol="BTCUSDT",
+        side="LONG",
+        leverage=5,
+        quantity=Decimal("0.05"),
+        entry_price=Decimal("60000"),
+        margin=Decimal("600"),
+        stop_losses=[SlTpItem(price=Decimal("59000"), quantity=Decimal("0.05"))],
+        status="OPEN",
+    )
+    tools.see_opening([], [], [armed_watch], last_action_no=3)
+    raw_open = await tools.open_position(
+        {
+            "symbol": "BTCUSDT",
+            "side": "LONG",
+            "entries": [{"quantity": 0.05}],
+            "leverage": 5,
+            "stopLossPrice": 59500,
+            "takeProfits": [{"price": 63000, "percent": 100}],
+            "playType": "BREAKOUT",
+            "signalsUsed": "momentum",
+            "invalidationCondition": "close < 59500",
+            "confidence": 75,
+        }
+    )
+    assert raw_open.startswith("{"), raw_open
+    res = json.loads(raw_open)
+    assert res["status"] == "ok" and plan_store.saved[0]["position_id"] == 777
+    assert len(plan_store.saved) == 1
+    saved_ctx = json.loads(plan_store.saved[0]["entry_ctx_json"])
+    assert saved_ctx["orderType"] == "MARKET" and saved_ctx["leverage"] == 5 and saved_ctx["stopPct"] == ctx_obj["stopPct"]
+    assert plan_store.saved[0]["entries_json"] is not None
+
+    # Opening state with an existing BTCUSDT position blocks a new BTCUSDT open directly via TradeGuard
+    tools_with_pos = TradeTools(
+        sim=sim_dto,  # type: ignore[arg-type]
+        sim_user_id=101,
+        symbol_whitelist={"BTCUSDT"},
+        mark_price=lambda _s: asyncio.sleep(0, result=Decimal("61000")),
+        plan_store=plan_store,  # type: ignore[arg-type]
+        watch_store=_WatchStore(),  # type: ignore[arg-type]
+        ctx=WakeCtx(
+            trader_id=11,
+            round_no=1,
+            interval="1h",
+            wake_time=now_t,
+            deadline_ms=now_t + 300_000,
+            risk=TraderSpec(name="Test", symbols=["BTCUSDT"], interval="1h", instructions="Test"),
+            lang=AgentLang.EN,
+        ),
+        gate=gates.of(11),
+        prompts=get_default_prompt_catalog(),
+    )
+    tools_with_pos.see_opening([opening_pos], [], [], last_action_no=4)
+    blocked = await tools_with_pos.open_position(
+        {
+            "symbol": "BTCUSDT",
+            "side": "LONG",
+            "entries": [{"quantity": 0.05}],
+            "leverage": 5,
+            "stopLossPrice": 59500,
+            "takeProfits": [{"price": 63000, "percent": 100}],
+            "playType": "BREAKOUT",
+            "signalsUsed": "momentum",
+            "invalidationCondition": "close < 59500",
+            "confidence": 75,
+        }
+    )
+    assert blocked.startswith("REJECTED:")
+
+    # EconCalendarGate: immediate return when no pending event, poll until filled, timeout fallback, single-flight
+    from types import SimpleNamespace
+
+    class _EmptyEcon:
+        async def select_window(self, from_ms: int, to_ms: int) -> list[Any]:
+            return []
+
+    gate_empty = EconCalendarGate(_EmptyEcon())
+    await gate_empty.wait_released(now_t)
+
+    syncs: list[int] = []
+    sleeps: list[float] = []
+    fake_clock = [now_t]
+
+    class _PollingEcon:
+        def __init__(self, fill_on: int) -> None:
+            self.fill_on = fill_on
+            self.calls = 0
+
+        async def select_window(self, from_ms: int, to_ms: int) -> list[Any]:
+            self.calls += 1
+            return [
+                SimpleNamespace(
+                    title="FOMC",
+                    country="US",
+                    event_time=now_t - 30_000,
+                    forecast="5.25%",
+                    previous="5.00%",
+                    actual="5.25%" if self.calls >= self.fill_on else None,
+                )
+            ]
+
+    async def _sync(f: int, t: int) -> None:
+        syncs.append(f)
+
+    async def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+        fake_clock[0] += int(sec * 1000)
+
+    poll_econ = _PollingEcon(fill_on=2)
+    gate_poll = EconCalendarGate(poll_econ, _sync, poll_ms=5_000, max_wait_ms=30_000, clock_ms=lambda: fake_clock[0], sleep_fn=_sleep)
+    await asyncio.gather(gate_poll.wait_released(now_t), gate_poll.wait_released(now_t))
+    assert len(syncs) >= 1 and poll_econ.calls >= 2
+
+    # Timeout fallback does not raise when actual never fills
+    timeout_clock = [now_t]
+
+    async def _sleep_to(sec: float) -> None:
+        timeout_clock[0] += int(sec * 1000)
+
+    gate_timeout = EconCalendarGate(_PollingEcon(fill_on=999), _sync, poll_ms=10_000, max_wait_ms=20_000, clock_ms=lambda: timeout_clock[0], sleep_fn=_sleep_to)
+    await gate_timeout.wait_released(now_t)
+
+
+@pytest.mark.asyncio
+async def test_runner_no_reasoning_fallback_and_prompt_gen_facts_wiring() -> None:
+    from wiib_agent.devices.prompt_gen import PromptGenFacts
+    from wiib_agent.devices.protocols import get_default_prompt_catalog
+    from wiib_agent.trader.runner import TraderWakeupRunner, WakeRound
+    from wiib_agent.trader.service import TraderPromptAssembler
+    from wiib_agent.trader.wake_context import WakeScope
+
+    prompts = get_default_prompt_catalog()
+    facts = PromptGenFacts()
+    assert facts._trader_max_model_calls == 12
+    assembler = TraderPromptAssembler(prompts)
+    wired = PromptGenFacts(
+        template_preview_fn=assembler.template_preview,
+        default_instructions_fn=assembler.default_instructions,
+        trader_max_model_calls=12,
+    )
+    sys_p, usr_p = wired.build_prompts(None, False, AgentLang.EN, AgentLang.EN)
+    assert "12" in sys_p and "BTCUSDT" in usr_p and "[Goal]" in usr_p
+
+    class _DummyToolBuilder:
+        def build_chat_tools(self, context: Any) -> list[ToolDef]:
+            return []
+
+        def build_trader_tools(self, context: Any) -> list[ToolDef]:
+            async def _noop() -> str:
+                return "ok"
+
+            return [ToolDef(name="account", description="Inspect account", parameters={"type": "object", "properties": {}}, handler=_noop)]
+
+        def build_debrief_tools(self, context: Any) -> list[ToolDef]:
+            return []
+
+    class _ToolThenEmptyLlm(FakeLlmClient):
+        def __init__(self) -> None:
+            super().__init__(
+                [
+                    LlmResponse(text="", tool_calls=[ToolCallItem(id="tc1", name="account", arguments={})]),
+                    LlmResponse(text=""),
+                ]
+            )
+
+    class _EmptyFactory:
+        async def resolve_endpoint(self, user_id: int, **kwargs: Any) -> EndpointConfig:
+            return EndpointConfig(id=1, user_id=user_id, name="Ep", model="m1", is_default=True)
+
+        async def build_client(self, user_id: int, **kwargs: Any) -> FakeLlmClient:
+            return _ToolThenEmptyLlm()
+
+        async def test_connection(self, endpoint: EndpointConfig) -> str | None:
+            return None
+
+    class _EnLang:
+        async def of(self, _uid: int) -> AgentLang:
+            return AgentLang.EN
+
+    class _MinSim:
+        def __init__(self) -> None:
+            self.equities: dict[int, Decimal] = {}
+
+        async def get_equity(self, user_id: int) -> Decimal:
+            return self.equities.get(user_id, Decimal("10000"))
+
+        async def get_balance_detail(self, user_id: int) -> dict[str, Any]:
+            eq = await self.get_equity(user_id)
+            return {"equity": eq, "available": eq, "balance": eq}
+
+        async def get_all_positions(self, user_id: int) -> list[Any]:
+            return []
+
+        async def get_pending_orders(self, user_id: int, symbol: str | None = None) -> list[Any]:
+            return []
+
+        async def get_closed_positions(self, user_id: int, limit: int = 50) -> list[Any]:
+            return []
+
+    repo = InMemoryTraderRepository()
+    sim = _MinSim()
+    sim.equities[702] = Decimal("10000")
+    trader = AiTraderRecord(user_id=1, name="QuietBot", status=STATUS_RUNNING, symbols="BTCUSDT", interval_code="1h", wake_window="00:00-24:00", sim_user_id=702)
+    await repo.insert_trader(trader)
+    now_t = int(datetime.now(tz=SGT).timestamp() * 1000)
+    runner = TraderWakeupRunner(
+        repo,
+        sim,
+        _EmptyFactory(),  # type: ignore[arg-type]
+        TraderLiveHub(),
+        tool_builder=_DummyToolBuilder(),
+        lang_resolver=_EnLang(),
+        prompts=prompts,
+        clock_ms=lambda: now_t + 1000,
+    )
+    dec = await runner.wake(trader, now_t, WakeRound(WakeScope.book(trader), now_t))
+    assert dec.status == DECISION_STATUS_OK, dec.error
+    assert dec.reasoning == prompts.get(AgentLang.EN, "trader.wake.noReasoning")

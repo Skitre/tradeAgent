@@ -6,15 +6,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from wiib_agent.devices.protocols import (
+    SGT,
     PromptCatalogProtocol,
     dt_to_ms,
     format_sgt,
@@ -1042,16 +1045,106 @@ class PlayStatsAssembler:
         lang: AgentLang,
     ) -> str | None:
         try:
-            return self._build(closed_positions, plans, lang)
+            return self._build(closed_positions, plans, lang, extra="")
         except Exception as exc:
             logger.warning("[PlayStats] assembly failed: %s", exc)
             return None
+
+    async def assemble_with_replay(
+        self,
+        closed_positions: Sequence[Mapping[str, Any]],
+        plans: Sequence[AiTraderPlanRecord],
+        case_files: Any,
+        lang: AgentLang,
+    ) -> str | None:
+        """Play-type breakdown + counterfactual stop/target replay lines for PromptGen & Review."""
+        try:
+            if not closed_positions:
+                return None
+            plan_by_pid = pair_closed_positions(closed_positions, plans)
+            replays = []
+            count = 0
+            for pos in closed_positions:
+                raw_id = pos.get("id")
+                if raw_id is None:
+                    continue
+                plan = plan_by_pid.get(int(raw_id))
+                pnl = _to_dec(pos.get("closedPnl") if pos.get("closedPnl") is not None else pos.get("closed_pnl"))
+                if plan is None or not plan.play_type or pnl is None or plan.stale:
+                    continue
+                count += 1
+                rep = await case_files.replay(pos, plan)
+                if rep is not None:
+                    replays.append(rep)
+                if count >= self.MAX_TRADES:
+                    break
+            extra = self.replay_lines(replays, lang) if len(replays) >= self.MIN_SAMPLE else ""
+            return self._build(closed_positions, plans, lang, extra=extra)
+        except Exception as exc:
+            logger.warning("[PlayStats] replay assembly failed: %s", exc)
+            return None
+
+    def replay_lines(self, replays: Sequence[Any], lang: AgentLang) -> str:
+        from wiib_agent.learning.case_files import CaseFileBuilder
+
+        summary = CaseFileBuilder.summarize(replays)
+        sep = self._prompts.get(lang, "trader.label.playStatsEntrySep")
+        row_strs: list[str] = []
+        for w in summary.widths:
+            if w.width == Decimal("1"):
+                width_label = self._prompts.get(lang, "trader.label.playStatsReplayOriginal")
+            else:
+                width_label = self._prompts.get(
+                    lang, "trader.label.playStatsReplayWidth", {"width": num_str(w.width)}
+                )
+            r_val = w.r.quantize(_Q2, rounding=ROUND_HALF_UP)
+            row_strs.append(
+                self._prompts.get(
+                    lang,
+                    "trader.label.playStatsReplayRow",
+                    {
+                        "width": width_label,
+                        "target": w.target,
+                        "stop": w.stop,
+                        "open": w.open,
+                        "r": signed_str(r_val),
+                    },
+                )
+            )
+        lines: list[str] = [
+            self._prompts.get(
+                lang,
+                "trader.label.playStatsReplayLine",
+                {"n": summary.trades, "rows": sep.join(row_strs)},
+            )
+        ]
+        if summary.managed > 0:
+            adds = (
+                ""
+                if summary.with_adds == 0
+                else self._prompts.get(lang, "trader.label.playStatsManageAdds", {"n": summary.with_adds})
+            )
+            lines.append(
+                self._prompts.get(
+                    lang,
+                    "trader.label.playStatsManageLine",
+                    {
+                        "n": summary.managed,
+                        "actual": signed_str(summary.actual_r.quantize(_Q2, rounding=ROUND_HALF_UP)),
+                        "untouched": signed_str(summary.untouched_r.quantize(_Q2, rounding=ROUND_HALF_UP)),
+                        "adds": adds,
+                    },
+                )
+            )
+        return "\n".join(lines) + "\n"
 
     def _build(
         self,
         closed_positions: Sequence[Mapping[str, Any]],
         plans: Sequence[AiTraderPlanRecord],
         lang: AgentLang,
+        *,
+        extra: str = "",
     ) -> str | None:
         if not closed_positions:
             return None
@@ -1109,6 +1202,8 @@ class PlayStatsAssembler:
                 {"rows": self._bucket_rows(sym_buckets, lambda s: s, lang)},
             )
         )
+        if extra:
+            lines.append(extra.rstrip("\n"))
         lines.append(self._prompts.get(lang, "trader.label.playStatsFooter"))
         return "\n".join(lines) + "\n"
 
@@ -2323,3 +2418,156 @@ class WakeBriefing:
             return json.dumps(acct, ensure_ascii=False, separators=(",", ":"))
         except Exception:
             return None
+
+
+# ==================== EntryContextCapturer & EconCalendarGate ====================
+
+
+class EntryContextCapturer:
+    """Captures 1h technical, calendar proximity, and funding snapshot at order entry into `entry_ctx_json`."""
+
+    EVENT_LOOKAROUND_MS = 12 * 3_600_000
+    INDICATOR_BARS = 192
+
+    def __init__(self, market_data: Any | None = None, econ_repo: Any | None = None) -> None:
+        self._market = market_data
+        self._econ = econ_repo
+
+    async def capture(
+        self,
+        symbol: str,
+        order_type: str,
+        entry_ref: Decimal,
+        stop_price: Decimal,
+        leverage: int,
+        now_ms_val: int,
+    ) -> str:
+        sym = symbol.strip().upper()
+        stop_dist = abs(entry_ref - stop_price)
+        stop_pct = (
+            ((stop_dist * Decimal("100")) / entry_ref).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+            if entry_ref > 0
+            else Decimal("0")
+        )
+        out: dict[str, Any] = {
+            "orderType": order_type,
+            "leverage": leverage,
+            "placedAt": now_ms_val,
+            "hourBj": datetime.fromtimestamp(now_ms_val / 1000.0, tz=SGT).hour,
+            "stopPct": float(stop_pct),
+        }
+
+        if self._market is not None and hasattr(self._market, "fetch_klines") and hasattr(self._market, "calc_indicators"):
+            try:
+                bars = await self._market.fetch_klines(sym, "1h", self.INDICATOR_BARS)
+                closed = [b for b in bars if getattr(b, "close_time", 0) <= now_ms_val] or list(bars)
+                if closed:
+                    ind = self._market.calc_indicators(closed)
+                    atr = _to_dec(ind.get("atr14"))
+                    if atr is not None and atr > 0:
+                        out["atr1h"] = float(atr)
+                        out["stopAtr"] = float((stop_dist / atr).quantize(_Q2, rounding=ROUND_HALF_UP))
+                    adx = _to_dec(ind.get("adx"))
+                    if adx is not None:
+                        out["adx1h"] = float(adx)
+                    boll_bw = _to_dec(ind.get("boll_bandwidth"))
+                    if boll_bw is not None:
+                        out["bollBw1h"] = float(boll_bw)
+            except Exception as exc:
+                logger.warning("[EntryContext] indicator fetch failed %s: %s", sym, exc)
+
+        if self._econ is not None and hasattr(self._econ, "select_window"):
+            try:
+                events = await self._econ.select_window(
+                    now_ms_val - self.EVENT_LOOKAROUND_MS,
+                    now_ms_val + self.EVENT_LOOKAROUND_MS,
+                )
+                us_events = [e for e in events if getattr(e, "country", None) == EconCalendarAssembler.COUNTRY]
+                if us_events:
+                    nearest = min(us_events, key=lambda r: abs(r.event_time - now_ms_val))
+                    out["eventMin"] = int((nearest.event_time - now_ms_val) / 60_000)
+                    out["eventTitle"] = nearest.title
+            except Exception as exc:
+                logger.warning("[EntryContext] calendar lookup failed: %s", exc)
+
+        if self._market is not None and hasattr(self._market, "premium_index"):
+            try:
+                prem = await self._market.premium_index(sym)
+                if isinstance(prem, Mapping) and prem.get("lastFundingRate") is not None:
+                    out["funding"] = str(prem["lastFundingRate"])
+            except Exception as exc:
+                logger.warning("[EntryContext] funding lookup failed %s: %s", sym, exc)
+
+        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+
+class EconCalendarGate:
+    """Single-flight pre-wake gate waiting up to `max_wait_ms` for pending US numeric calendar actuals."""
+
+    LOOKBACK_MS = 10 * 60_000
+
+    def __init__(
+        self,
+        econ_repo: Any | None = None,
+        sync_fn: Callable[[int, int], Awaitable[Any]] | None = None,
+        *,
+        poll_ms: int = 5_000,
+        max_wait_ms: int = 30_000,
+        clock_ms: Callable[[], int] = now_ms,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._repo = econ_repo
+        self._sync_fn = sync_fn
+        self._poll_ms = poll_ms
+        self._max_wait_ms = max_wait_ms
+        self._clock_ms = clock_ms
+        self._sleep_fn = sleep_fn
+        self._last_boundary: int = -1
+        self._gate_task: asyncio.Task[None] | None = None
+
+    async def wait_released(self, boundary_ms: int) -> None:
+        """Await release for `boundary_ms`; concurrent callers on the same boundary share one poll task."""
+        if boundary_ms != self._last_boundary:
+            self._last_boundary = boundary_ms
+            if await self._has_pending(boundary_ms):
+                self._gate_task = asyncio.create_task(self._poll_until_released(boundary_ms))
+            else:
+                self._gate_task = None
+        if self._gate_task is not None:
+            try:
+                await self._gate_task
+            except Exception as exc:
+                logger.warning("[EconGate] wait failed boundary=%s: %s", boundary_ms, exc)
+
+    async def _has_pending(self, boundary_ms: int) -> bool:
+        if self._repo is None or not hasattr(self._repo, "select_window"):
+            return False
+        try:
+            rows = await self._repo.select_window(boundary_ms - self.LOOKBACK_MS, boundary_ms)
+            return any(
+                getattr(r, "country", None) == EconCalendarAssembler.COUNTRY
+                and getattr(r, "actual", None) is None
+                and (getattr(r, "forecast", None) is not None or getattr(r, "previous", None) is not None)
+                for r in rows
+            )
+        except Exception as exc:
+            logger.warning("[EconGate] pending check failed, releasing: %s", exc)
+            return False
+
+    async def _poll_until_released(self, boundary_ms: int) -> None:
+        start = self._clock_ms()
+        logger.info("[EconGate] boundary=%s hit macro release; waiting for actuals", boundary_ms)
+        while True:
+            if self._sync_fn is not None:
+                try:
+                    await self._sync_fn(boundary_ms - self.LOOKBACK_MS, boundary_ms)
+                except Exception as exc:
+                    logger.warning("[EconGate] sync poll failed: %s", exc)
+            waited = self._clock_ms() - start
+            if not await self._has_pending(boundary_ms):
+                logger.info("[EconGate] boundary=%s actuals settled (waited %sms)", boundary_ms, waited)
+                return
+            if waited >= self._max_wait_ms:
+                logger.warning("[EconGate] boundary=%s timed out after %sms, releasing", boundary_ms, self._max_wait_ms)
+                return
+            await self._sleep_fn(self._poll_ms / 1000.0)
