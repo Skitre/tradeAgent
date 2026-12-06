@@ -48,6 +48,7 @@ from wiib_agent.trader.models import (
     AiTraderPlanRecord,
     AiTraderRecord,
 )
+from wiib_agent.trader.service import reconcile_trader_plans
 from wiib_agent.trader.store import TraderRepository
 from wiib_common.enums import AgentLang
 
@@ -171,6 +172,8 @@ class DebriefRunner:
         if trader.sim_user_id is None:
             return None
         oldest = ts - self.MAX_AGE_MS
+        closed_positions = await self._sim.get_closed_positions(trader.sim_user_id, limit=200)
+        await reconcile_trader_plans(self._repo, self._sim, trader, closed_positions=closed_positions)
         closed_plans = await self._repo.list_plans(trader.id, trader.round_no, status=PLAN_STATUS_CLOSED)
         plan_by_pos: dict[int, AiTraderPlanRecord] = {}
         for p in closed_plans:
@@ -196,7 +199,6 @@ class DebriefRunner:
         if not plan_by_pos:
             return None
 
-        closed_positions = await self._sim.get_closed_positions(trader.sim_user_id, limit=200)
         candidates: list[tuple[int, dict[str, Any]]] = []
         for pos in closed_positions:
             pid = int(pos.get("id", 0))
@@ -222,6 +224,7 @@ class DebriefRunner:
         if trader.sim_user_id is None:
             return None, "trader.debrief.notFound"
         closed = await self._sim.get_closed_positions(trader.sim_user_id, limit=200)
+        await reconcile_trader_plans(self._repo, self._sim, trader, closed_positions=closed)
         pos = next((p for p in closed if int(p.get("id", -1)) == position_id), None)
         if pos is None:
             return None, "trader.debrief.notFound"

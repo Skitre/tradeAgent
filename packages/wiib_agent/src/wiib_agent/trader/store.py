@@ -101,6 +101,10 @@ class TraderRepository(Protocol):
         self, plan_id: int, at_ms: int, rev_type: str, change: str, reason: str
     ) -> None: ...
     async def mark_plans_reviewed(self, plan_ids: Sequence[int], review_id: int) -> None: ...
+    async def link_plan_position(self, plan_id: int, position_id: int) -> None: ...
+    async def close_plan(
+        self, plan_id: int, closed_wake_time: int, *, position_id: int | None = None
+    ) -> None: ...
     async def archive_plans(self, trader_id: int, round_no: int, closed_wake_time: int) -> None: ...
     async def delete_plans(self, trader_id: int, *, up_to_round: int | None = None) -> None: ...
 
@@ -446,6 +450,24 @@ class InMemoryTraderRepository:
             p = self.plans.get(pid)
             if p is not None:
                 p.review_id = review_id
+
+    async def link_plan_position(self, plan_id: int, position_id: int) -> None:
+        p = self.plans.get(plan_id)
+        if p is not None and p.position_id is None:
+            p.position_id = position_id
+            p.updated_at = utc_now()
+
+    async def close_plan(
+        self, plan_id: int, closed_wake_time: int, *, position_id: int | None = None
+    ) -> None:
+        p = self.plans.get(plan_id)
+        if p is not None and p.status == PLAN_STATUS_LIVE:
+            p.status = PLAN_STATUS_CLOSED
+            if p.closed_wake_time is None:
+                p.closed_wake_time = closed_wake_time
+            if position_id is not None and p.position_id is None:
+                p.position_id = position_id
+            p.updated_at = utc_now()
 
     async def archive_plans(self, trader_id: int, round_no: int, closed_wake_time: int) -> None:
         for p in self.plans.values():
@@ -1208,6 +1230,34 @@ class PgTraderRepository:
             "UPDATE ai_trader_plan SET review_id = $2, updated_at = CURRENT_TIMESTAMP WHERE id = ANY($1::bigint[])",
             list(plan_ids),
             review_id,
+        )
+
+    async def link_plan_position(self, plan_id: int, position_id: int) -> None:
+        await self._db.execute(
+            """
+            UPDATE ai_trader_plan
+               SET position_id = $2, updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1 AND position_id IS NULL
+            """,
+            plan_id,
+            position_id,
+        )
+
+    async def close_plan(
+        self, plan_id: int, closed_wake_time: int, *, position_id: int | None = None
+    ) -> None:
+        await self._db.execute(
+            """
+            UPDATE ai_trader_plan
+               SET status = 'CLOSED',
+                   closed_wake_time = COALESCE(closed_wake_time, $2),
+                   position_id = COALESCE(position_id, $3),
+                   updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1 AND status = 'LIVE'
+            """,
+            plan_id,
+            closed_wake_time,
+            position_id,
         )
 
     async def archive_plans(self, trader_id: int, round_no: int, closed_wake_time: int) -> None:

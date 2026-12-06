@@ -720,7 +720,7 @@ trader:
     targetRuleShort: every SHORT take-profit rung must be below the mark
     planAlreadyExists: this position already has a plan and plans cannot be rewritten - adding to the position or closing and reopening are the legitimate ways to change a thesis
     expired: this round is out of time (budget exhausted); no further trading action runs and this call was not sent
-    openingStage: "Trading decisions have not started, so opening, adding and reversing are unavailable in this part. Complete the independent search assessment and decide in the trading part. This call was not sent."
+    openingStage: "Trading decisions have not started, so opening, adding and reversing are unavailable in this part. Send a plain-text reply with NO tool calls to finish this part first; the system will then advance you to the next stage before you place orders. This call was not sent."
     otherSymbol: "This round handles {{symbol}} only; {{given}} is outside it and this call was not sent. Other symbols are handled by their own rounds and the routine round"
     # Several rounds can run at once: just before acting the symbol turns out to have changed since this round last looked, so the action is held and the change is shown first (TradeTools.changedSince)
     changed: "This {{tool}} was not executed. {{symbol}} has changed since you last looked{{by}}. What you last saw: {{before}}. Now: {{now}}. If you still want it, submit again against the latest state."

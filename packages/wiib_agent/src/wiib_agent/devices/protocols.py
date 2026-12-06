@@ -15,7 +15,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -79,7 +79,8 @@ def now_ms() -> int:
 
 
 def utc_now() -> datetime:
-    return datetime.now(UTC).replace(tzinfo=None)
+    """Return naive local-timezone wall clock matching Postgres CURRENT_TIMESTAMP and wiib-sim."""
+    return datetime.now()
 
 
 def format_sgt(epoch_ms: int) -> str:
@@ -104,13 +105,24 @@ def sgt_day_start_ms(epoch_ms: int) -> int:
     return int(midnight.timestamp() * 1000)
 
 
-def dt_to_ms(value: datetime | int | float | None) -> int:
+def dt_to_ms(value: datetime | str | int | float | None) -> int:
     if value is None:
         return 0
     if isinstance(value, (int, float)):
         return int(value)
-    if value.tzinfo is None:
-        return int(value.replace(tzinfo=UTC).timestamp() * 1000)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            return int(float(text))
+        except ValueError:
+            pass
+        iso = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            value = datetime.fromisoformat(iso)
+        except ValueError:
+            return 0
     return int(value.timestamp() * 1000)
 
 

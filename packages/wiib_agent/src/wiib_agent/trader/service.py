@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from collections.abc import Collection, Sequence
@@ -41,6 +42,7 @@ from wiib_agent.trader.models import (
     MAX_ROUNDS_KEPT,
     MAX_SYMBOLS,
     PLAN_STATUS_CLOSED,
+    PLAN_STATUS_LIVE,
     STATUS_LIQUIDATED,
     STATUS_PAUSED,
     STATUS_RUNNING,
@@ -481,8 +483,22 @@ class TraderService:
     async def latest_review_time(self, trader_id: int) -> int | None:
         return await self._repo.latest_review_time(trader_id)
 
-    async def plans(self, trader: AiTraderRecord) -> list[AiTraderPlanRecord]:
-        return await self._repo.list_plans(trader.id, trader.round_no)
+    async def plans(
+        self,
+        trader: AiTraderRecord,
+        *,
+        open_positions: Sequence[dict[str, Any]] | None = None,
+        pending_orders: Sequence[dict[str, Any]] | None = None,
+    ) -> list[AiTraderPlanRecord]:
+        if trader.sim_user_id is not None:
+            return await reconcile_trader_plans(
+                self._repo,
+                self._sim,
+                trader,
+                open_positions=open_positions,
+                pending_orders=pending_orders,
+            )
+        return await self._repo.list_plans(trader.id, trader.round_no, status=PLAN_STATUS_LIVE)
 
     async def armed_watches(self, trader: AiTraderRecord) -> list[AiTraderWatchRecord]:
         return await self._repo.list_armed_watches(trader.id, trader.round_no)
@@ -800,7 +816,13 @@ class TraderActionService:
 def infer_close_manner(position: dict[str, Any]) -> str:
     """Language-independent close manner code: takeProfit | stopLoss | manual | liquidated | UNKNOWN."""
     status = str(position.get("status", "")).upper()
-    reason = str(position.get("closeReason") or position.get("close_reason") or "").upper()
+    reason = str(
+        position.get("closedBy")
+        or position.get("closed_by")
+        or position.get("closeReason")
+        or position.get("close_reason")
+        or ""
+    ).upper()
     if status == "LIQUIDATED" or "LIQUIDAT" in reason:
         return "liquidated"
     if "STOP_LOSS" in reason or reason == "SL":
@@ -810,6 +832,167 @@ def infer_close_manner(position: dict[str, Any]) -> str:
     if status == "CLOSED":
         return "manual"
     return "UNKNOWN"
+
+
+async def reconcile_trader_plans(
+    repo: TraderRepository,
+    sim_client: SimTradeClientProtocol,
+    trader: AiTraderRecord,
+    *,
+    open_positions: Sequence[dict[str, Any]] | None = None,
+    closed_positions: Sequence[dict[str, Any]] | None = None,
+    pending_orders: Sequence[dict[str, Any]] | None = None,
+) -> list[AiTraderPlanRecord]:
+    """Keep `ai_trader_plan` LIVE/CLOSED status and `position_id` in sync with `wiib-sim` positions.
+
+    1. Links `LIVE` plans created via pure limit orders (`position_id is None`) once filled.
+    2. Marks `LIVE` plans as `CLOSED` with `closed_wake_time` once their position is closed.
+    3. Closes orphaned limit-only plans whose pending orders were cancelled/expired without filling.
+    """
+    live_plans = await repo.list_plans(trader.id, trader.round_no, status=PLAN_STATUS_LIVE)
+    if not live_plans or trader.sim_user_id is None:
+        return live_plans
+
+    open_list = (
+        list(open_positions)
+        if open_positions is not None
+        else await sim_client.get_all_positions(trader.sim_user_id)
+    )
+    closed_list = (
+        list(closed_positions)
+        if closed_positions is not None
+        else await sim_client.get_closed_positions(trader.sim_user_id, limit=200)
+    )
+    pending_list = (
+        list(pending_orders)
+        if pending_orders is not None
+        else await sim_client.get_pending_orders(trader.sim_user_id, None)
+    )
+
+    all_plans = await repo.list_plans(trader.id, trader.round_no)
+    claimed_pos_ids = {p.position_id for p in all_plans if p.position_id is not None}
+
+    open_by_id = {int(p["id"]): p for p in open_list if p.get("id") is not None}
+    closed_by_id = {int(p["id"]): p for p in closed_list if p.get("id") is not None}
+    pending_keys: set[tuple[str, str]] = set()
+    pending_groups: set[str] = set()
+    for o in pending_list:
+        sym = str(o.get("symbol", "")).upper()
+        oside = str(o.get("orderSide") or o.get("order_side") or "").upper()
+        if sym and oside.startswith("OPEN_"):
+            pending_keys.add((sym, oside.removeprefix("OPEN_")))
+        gid = o.get("groupId") or o.get("group_id")
+        if gid:
+            pending_groups.add(str(gid))
+
+    remaining_live: list[AiTraderPlanRecord] = []
+    for plan in live_plans:
+        sym = plan.symbol.upper()
+        side = plan.side.upper()
+
+        if plan.position_id is None:
+            matched_open = next(
+                (
+                    p
+                    for p in open_list
+                    if p.get("id") is not None
+                    and int(p["id"]) not in claimed_pos_ids
+                    and str(p.get("symbol", "")).upper() == sym
+                    and str(p.get("side", "")).upper() == side
+                ),
+                None,
+            )
+            if matched_open is not None:
+                pid = int(matched_open["id"])
+                await repo.link_plan_position(plan.id, pid)
+                plan.position_id = pid
+                claimed_pos_ids.add(pid)
+                remaining_live.append(plan)
+                continue
+
+            closed_matches = [
+                p
+                for p in closed_list
+                if p.get("id") is not None
+                and int(p["id"]) not in claimed_pos_ids
+                and str(p.get("symbol", "")).upper() == sym
+                and str(p.get("side", "")).upper() == side
+                and dt_to_ms(p.get("createdAt") or p.get("created_at")) >= plan.opened_wake_time - 60_000
+            ]
+            if closed_matches:
+                closed_matches.sort(key=lambda p: int(p["id"]))
+                chosen = closed_matches[0]
+                pid = int(chosen["id"])
+                close_ms = dt_to_ms(chosen.get("updatedAt") or chosen.get("updated_at")) or now_ms()
+                await repo.close_plan(plan.id, close_ms, position_id=pid)
+                plan.position_id = pid
+                plan.status = PLAN_STATUS_CLOSED
+                plan.closed_wake_time = close_ms
+                claimed_pos_ids.add(pid)
+                continue
+
+            has_pending = (sym, side) in pending_keys or (
+                plan.order_group is not None and plan.order_group in pending_groups
+            )
+            if not has_pending:
+                close_ms = now_ms()
+                await repo.close_plan(plan.id, close_ms)
+                plan.status = PLAN_STATUS_CLOSED
+                plan.closed_wake_time = close_ms
+                continue
+
+            remaining_live.append(plan)
+            continue
+
+        if plan.position_id in open_by_id:
+            remaining_live.append(plan)
+            continue
+
+        closed_pos = closed_by_id.get(plan.position_id)
+        if closed_pos is not None:
+            close_ms = dt_to_ms(closed_pos.get("updatedAt") or closed_pos.get("updated_at")) or now_ms()
+            await repo.close_plan(plan.id, close_ms, position_id=plan.position_id)
+            plan.status = PLAN_STATUS_CLOSED
+            plan.closed_wake_time = close_ms
+            continue
+
+        remaining_live.append(plan)
+
+    return remaining_live
+
+
+def _find_close_decision(
+    decisions: Sequence[AiTraderDecisionRecord], position_id: int
+) -> TradeDecisionRef | None:
+    """Locate the manual/preset decision that closed `position_id` (if any)."""
+    for d in decisions:
+        if not d.actions_json:
+            continue
+        try:
+            actions = json.loads(d.actions_json)
+        except Exception:
+            continue
+        if not isinstance(actions, list):
+            continue
+        for act in actions:
+            if not isinstance(act, dict):
+                continue
+            tool = str(act.get("tool", ""))
+            if tool not in ("close_position", "reverse_position", "preset"):
+                continue
+            if act.get("status") not in ("ok", "partial"):
+                continue
+            args = act.get("args") if isinstance(act.get("args"), dict) else {}
+            target_pid = args.get("positionId") or act.get("positionId")
+            if target_pid is not None and int(target_pid) == position_id:
+                reason = args.get("reason") or act.get("reason")
+                return TradeDecisionRef(
+                    id=d.id,
+                    wake_time=d.wake_time,
+                    kind=d.kind,
+                    reason=str(reason) if reason else None,
+                )
+    return None
 
 
 def to_plan_view(p: AiTraderPlanRecord) -> AiTraderPlanView:
@@ -894,6 +1077,7 @@ class TradeRecordService:
         closed = await self._sim.get_closed_positions(trader.sim_user_id, limit=200)
         if not closed:
             return []
+        await reconcile_trader_plans(self._repo, self._sim, trader, closed_positions=closed)
         plans = await self._repo.list_plans(trader.id, trader.round_no)
         plan_by_pos: dict[int, AiTraderPlanRecord] = {
             p.position_id: p for p in plans if p.position_id is not None
@@ -907,6 +1091,10 @@ class TradeRecordService:
 
         decisions = await self._repo.list_decisions(trader.id, trader.round_no, limit=100)
         decisions_by_id = {d.id: d for d in decisions}
+        wake_by_time: dict[int, AiTraderDecisionRecord] = {}
+        for d in decisions:
+            if d.kind in WAKE_KINDS:
+                wake_by_time.setdefault(d.wake_time, d)
 
         out: list[TradeRecordView] = []
         now = now_ms()
@@ -923,6 +1111,14 @@ class TradeRecordService:
 
             opened_at = dt_to_ms(pos.get("createdAt") or pos.get("created_at"))
             closed_at = dt_to_ms(pos.get("updatedAt") or pos.get("updated_at"))
+            close_manner = infer_close_manner(pos)
+            open_dec_rec = wake_by_time.get(plan.opened_wake_time) if plan is not None else None
+            open_decision = (
+                TradeDecisionRef(id=open_dec_rec.id, wake_time=open_dec_rec.wake_time, kind=open_dec_rec.kind)
+                if open_dec_rec is not None
+                else None
+            )
+            close_decision = _find_close_decision(decisions, pid) if close_manner == "manual" else None
             debriefing = (
                 self._debrief_runner.is_running_position(trader.id, pid)
                 if self._debrief_runner is not None
@@ -954,10 +1150,10 @@ class TradeRecordService:
                     ),
                     opened_at=opened_at,
                     closed_at=closed_at,
-                    close_manner_key=infer_close_manner(pos),
+                    close_manner_key=close_manner,
                     plan=to_plan_view(plan) if plan is not None else None,
-                    open_decision=None,
-                    close_decision=None,
+                    open_decision=open_decision,
+                    close_decision=close_decision,
                     debrief=(
                         TradeDecisionRef(id=ok_debrief.id, wake_time=ok_debrief.wake_time, kind=KIND_DEBRIEF)
                         if ok_debrief is not None

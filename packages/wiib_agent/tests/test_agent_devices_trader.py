@@ -774,3 +774,187 @@ async def test_verifier_regressions_unauthorized_unreported_rejected_open_and_pr
     await repo.insert_watch(w_close)
     await preset.execute(w_close, Decimal("0.25"), 1_700_000_003_000)
     assert sim.closed_requests[-1][1]["quantity"] == 52.0
+
+
+@pytest.mark.asyncio
+async def test_dt_to_ms_iso_plan_reconciliation_trades_and_plan_store_adapter() -> None:
+    from datetime import UTC
+
+    from wiib_agent.app import _TraderPlanStoreAdapter
+    from wiib_agent.devices.protocols import dt_to_ms, now_ms
+    from wiib_agent.trader.models import (
+        PLAN_STATUS_CLOSED,
+        PLAN_STATUS_LIVE,
+        AiTraderDecisionRecord,
+        AiTraderPlanRecord,
+    )
+    from wiib_agent.trader.service import TradeRecordService
+
+    # 1. dt_to_ms handles ISO strings (naive local + Z/offset aware), numeric strings, and datetime
+    utc_dt = datetime(2026, 12, 6, 14, 34, 21, tzinfo=UTC)
+    assert dt_to_ms("2026-12-06T14:34:21Z") == int(utc_dt.timestamp() * 1000)
+    assert dt_to_ms("2026-12-06T22:34:21+08:00") == int(utc_dt.timestamp() * 1000)
+    local_dt = datetime(2026, 12, 6, 22, 34, 21)
+    assert dt_to_ms("2026-12-06T22:34:21") == int(local_dt.timestamp() * 1000)
+    assert dt_to_ms(local_dt) == int(local_dt.timestamp() * 1000)
+    assert dt_to_ms("1796568389253") == 1796568389253
+    assert dt_to_ms("") == 0
+    assert dt_to_ms(None) == 0
+
+    # 2. Plan reconciliation links limit-filled open plans, closes closed plans, and enables /trades debriefable
+    repo = InMemoryTraderRepository()
+    sim = FakeSimClient()
+    trader = AiTraderRecord(user_id=1, name="PlanBot", status=STATUS_RUNNING, symbols="BTCUSDT,ETHUSDT", sim_user_id=601)
+    tid = await repo.insert_trader(trader)
+
+    now = now_ms()
+    opened_dt = datetime.fromtimestamp((now - 3_600_000) / 1000)
+    closed_dt = datetime.fromtimestamp((now - 1_200_000) / 1000)
+    open_wake = int(opened_dt.timestamp() * 1000)
+
+    await repo.insert_decision(
+        AiTraderDecisionRecord(
+            trader_id=tid,
+            round_no=1,
+            wake_time=open_wake,
+            kind=KIND_TRADE,
+            status=DECISION_STATUS_OK,
+        )
+    )
+    p_closed = await repo.insert_plan(
+        AiTraderPlanRecord(
+            trader_id=tid,
+            round_no=1,
+            symbol="BTCUSDT",
+            side="LONG",
+            play_type="BREAKOUT",
+            invalidation_condition="close < 45500",
+            opened_wake_time=open_wake,
+            position_id=10,
+            status=PLAN_STATUS_LIVE,
+        )
+    )
+    p_limit_open = await repo.insert_plan(
+        AiTraderPlanRecord(
+            trader_id=tid,
+            round_no=1,
+            symbol="ETHUSDT",
+            side="LONG",
+            play_type="PULLBACK",
+            invalidation_condition="close < 1400",
+            opened_wake_time=open_wake,
+            position_id=None,
+            status=PLAN_STATUS_LIVE,
+        )
+    )
+    p_cancelled = await repo.insert_plan(
+        AiTraderPlanRecord(
+            trader_id=tid,
+            round_no=1,
+            symbol="SOLUSDT",
+            side="SHORT",
+            play_type="RANGE",
+            invalidation_condition="close > 90",
+            opened_wake_time=open_wake,
+            position_id=None,
+            status=PLAN_STATUS_LIVE,
+        )
+    )
+
+    sim.positions[601] = [{"id": 11, "symbol": "ETHUSDT", "side": "LONG"}]
+    sim.closed_positions[601] = [
+        {
+            "id": 10,
+            "symbol": "BTCUSDT",
+            "side": "LONG",
+            "leverage": 5,
+            "entryPrice": 46000,
+            "closedPrice": 45500,
+            "closedPnl": -50,
+            "status": "CLOSED",
+            "closedBy": "STOP_LOSS",
+            "createdAt": opened_dt.isoformat(),
+            "updatedAt": closed_dt.isoformat(),
+        }
+    ]
+
+    trs = TradeRecordService(repo, sim)
+    trades = await trs.closed_trades(trader)
+    assert len(trades) == 1
+    assert trades[0].position_id == 10
+    assert trades[0].close_manner_key == "stopLoss"
+    assert trades[0].plan is not None and trades[0].plan.id == p_closed
+    assert trades[0].open_decision is not None and trades[0].open_decision.wake_time == open_wake
+    assert trades[0].debriefable is True
+
+    # Verify DB plan states after reconciliation
+    closed_plan = await repo.get_plan(p_closed)
+    assert closed_plan is not None and closed_plan.status == PLAN_STATUS_CLOSED and closed_plan.closed_wake_time is not None
+    open_plan = await repo.get_plan(p_limit_open)
+    assert open_plan is not None and open_plan.status == PLAN_STATUS_LIVE and open_plan.position_id == 11
+    cancelled_plan = await repo.get_plan(p_cancelled)
+    assert cancelled_plan is not None and cancelled_plan.status == PLAN_STATUS_CLOSED and cancelled_plan.position_id is None
+
+    # 3. _TraderPlanStoreAdapter.save_plan handles covers_plan=True (revise) and covers_plan=False (close stale LIVE)
+    adapter = _TraderPlanStoreAdapter(repo)
+    await adapter.save_plan(
+        trader_id=tid,
+        round_no=1,
+        symbol="ETHUSDT",
+        side="LONG",
+        play_type="PULLBACK",
+        signals_used="add on dip",
+        invalidation_condition="close < 1400",
+        entry_price=Decimal("1418"),
+        stop_loss_price=Decimal("1400"),
+        take_profits=[],
+        opened_wake_time=now,
+        position_id=11,
+        order_group="grp-eth",
+        covers_plan=True,
+        lang=AgentLang.ZH,
+    )
+    live_eth_plans = [p for p in await repo.list_plans(tid, 1, status=PLAN_STATUS_LIVE) if p.symbol == "ETHUSDT"]
+    assert len(live_eth_plans) == 1
+    assert live_eth_plans[0].revisions_json is not None and "ADD" in live_eth_plans[0].revisions_json
+
+    # New fresh trade (covers_plan=False) closes stale live plan instead of duplicating
+    await adapter.save_plan(
+        trader_id=tid,
+        round_no=1,
+        symbol="ETHUSDT",
+        side="LONG",
+        play_type="BREAKOUT",
+        signals_used="new breakout",
+        invalidation_condition="close < 1450",
+        entry_price=Decimal("1460"),
+        stop_loss_price=Decimal("1450"),
+        take_profits=[],
+        opened_wake_time=now + 1000,
+        position_id=12,
+        order_group="grp-eth-2",
+        covers_plan=False,
+        lang=AgentLang.ZH,
+    )
+    live_eth_plans2 = [p for p in await repo.list_plans(tid, 1, status=PLAN_STATUS_LIVE) if p.symbol == "ETHUSDT"]
+    assert len(live_eth_plans2) == 1 and live_eth_plans2[0].position_id == 12
+    old_eth = await repo.get_plan(p_limit_open)
+    assert old_eth is not None and old_eth.status == PLAN_STATUS_CLOSED
+
+    # 4. TradeEventListener syncs LIMIT_FILLED & STOP_LOSS plans
+    sim.positions[601] = []
+    listener = TradeEventListener(repo, sim, UnreportedEventsStore(repo), clock_ms=lambda: now + 2000)
+    await listener.on_event(
+        TradeEvent(
+            type=TradeEvent.STOP_LOSS,
+            user_id=601,
+            position_id=12,
+            symbol="ETHUSDT",
+            side="LONG",
+            quantity=Decimal("1"),
+            price=Decimal("1449"),
+            at=now + 2000,
+        )
+    )
+    eth12 = await repo.get_plan_by_position(tid, 1, 12)
+    assert eth12 is not None and eth12.status == PLAN_STATUS_CLOSED

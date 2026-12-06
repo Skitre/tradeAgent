@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -47,6 +48,8 @@ from wiib_common.enums import ErrorCode
 from wiib_common.exceptions import BizException
 from wiib_common.i18n import MessageCatalog, get_message_catalog
 from wiib_common.schemas import Result
+
+logger = logging.getLogger(__name__)
 
 
 def create_trader_router(
@@ -426,7 +429,7 @@ def create_trader_router(
                 pending = await sim.get_pending_orders(t.sim_user_id, None)
             except Exception:
                 pass
-        plans = [to_plan_view(p) for p in await svc.plans(t)]
+        plans = [to_plan_view(p) for p in await svc.plans(t, open_positions=positions, pending_orders=pending)]
         watches = [to_watch_view(w) for w in await svc.armed_watches(t)]
         sched = _sched(request)
         next_wake = sched.next_routine_wake_at(t) if (sched is not None and t.status == STATUS_RUNNING) else None
@@ -485,7 +488,8 @@ def create_trader_router(
             return Result.ok([])
         try:
             return Result.ok(await trs.closed_trades(t))
-        except Exception:
+        except Exception as exc:
+            logger.warning("[TraderRoutes] closed_trades failed traderId=%s: %s", trader_id, exc, exc_info=True)
             return Result.ok([])
 
     @router.get("/{trader_id}/ledger")

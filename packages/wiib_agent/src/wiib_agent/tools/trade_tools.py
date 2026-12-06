@@ -1631,6 +1631,8 @@ class TradeTools:
                     _plain(quantity),
                     reason,
                 )
+                if quantity >= pos.quantity:
+                    await self._safe_close_plan(pos.symbol, pos.side, pos.id)
                 return self._ok("close_position", arg_summary, resp.to_camel_dict())
             except Exception as exc:
                 return self._fail("close_position", arg_summary, str(exc))
@@ -1730,6 +1732,7 @@ class TradeTools:
                     "open": {"tool": "open_position", "status": TradeActions.NOT_ATTEMPTED},
                 }
                 if close_resp.status == "LIQUIDATED":
+                    await self._safe_close_plan(pos.symbol, pos.side, pos.id)
                     legs["close"]["status"] = TradeActions.LIQUIDATED
                     err = self.prompts.get(self.ctx.lang, "trader.reject.reverseLiquidated")
                     rec = {"tool": "reverse_position", "args": arg_summary, "status": TradeActions.PARTIAL, "result": legs, "error": err}
@@ -1744,6 +1747,7 @@ class TradeTools:
                     _plain(close_resp.quantity),
                     signals_used,
                 )
+                await self._safe_close_plan(pos.symbol, pos.side, pos.id)
 
                 after = await self._account()
                 mark2 = await self.mark_price(pos.symbol)
@@ -2226,6 +2230,22 @@ class TradeTools:
             )
         except Exception as exc:
             logger.warning("[TradeTools] plan revision failed: %s", exc)
+
+    async def _safe_close_plan(self, symbol: str, side: str, position_id: int | None) -> None:
+        closer = getattr(self.plan_store, "close_plan", None)
+        if closer is None:
+            return
+        try:
+            await closer(
+                trader_id=self.ctx.trader_id,
+                round_no=self.ctx.round_no,
+                symbol=symbol,
+                side=side,
+                position_id=position_id,
+                closed_wake_time=self.ctx.wake_time,
+            )
+        except Exception as exc:
+            logger.warning("[TradeTools] plan close failed: %s", exc)
 
     # ==================== ToolDef Export (9 Serial Tools) ====================
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import Callable, Sequence
@@ -70,6 +71,62 @@ MAX_MODEL_CALLS_STAGED = 13
 
 TRIGGER_KIND_PRIORITY: tuple[str, ...] = (KIND_EVENT, KIND_DRAWDOWN, KIND_WATCH, KIND_ALERT)
 _LEDGER_REF_RE = re.compile(r"#(\d{1,18})")
+
+
+_REPLY_PREFIXES: tuple[str, ...] = ("REJECTED:", "ERROR:", "PARTIAL:", "UNKNOWN:")
+
+
+def _parse_tool_args(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                return loaded
+        except Exception:
+            return None
+    return None
+
+
+def _build_action_row(
+    tool_name: str,
+    args: dict[str, Any] | None,
+    content: str,
+    *,
+    skipped: bool,
+    at_ms: int,
+) -> dict[str, Any]:
+    status = "not_attempted" if skipped else infer_reply_status(content)
+    row: dict[str, Any] = {"tool": tool_name, "status": status, "at": at_ms}
+    if args is not None:
+        row["args"] = args
+
+    body = content.strip()
+    upper = body.upper()
+    for prefix in _REPLY_PREFIXES:
+        if upper.startswith(prefix):
+            body = body[len(prefix) :].strip()
+            break
+
+    if status == "rejected":
+        row["rejected"] = body or content
+        return row
+    if status == "error":
+        row["error"] = body or content
+        return row
+
+    if tool_name in SERIAL_TOOLS:
+        if body.startswith(("{", "[")):
+            try:
+                row["result"] = json.loads(body)
+                return row
+            except Exception:
+                pass
+        row["result"] = body[:1000]
+    else:
+        row["result"] = content[:500]
+    return row
 
 
 # ==================== WakeScope, WakeRound & Parallel Desks ====================
@@ -653,6 +710,7 @@ class TraderWakeupRunner:
 
             max_calls = self.MAX_MODEL_CALLS_STAGED if flow.is_multi_stage else self.MAX_MODEL_CALLS
             actions_log: list[dict[str, Any]] = []
+            call_args_by_id: dict[str, dict[str, Any]] = {}
             history: list[LlmMessage] = [LlmMessage.user(opening)]
             stage_texts: list[str] = []
             total_calls = 0
@@ -660,6 +718,29 @@ class TraderWakeupRunner:
             total_completion_tokens: int | None = None
             total_tokens: int | None = None
             total_cached_tokens: int | None = None
+
+            def _on_model_end(_n: int, msg: LlmMessage) -> None:
+                for tc in msg.tool_calls:
+                    parsed = _parse_tool_args(tc.arguments)
+                    if parsed is not None:
+                        call_args_by_id[tc.id] = parsed
+                run.call_end(msg.content, msg.tool_calls)
+                flow.replied(msg)
+
+            def _on_tool_result(tr: Any, skipped: bool) -> None:
+                if skipped:
+                    run.tool_skipped(tr.id, tr.name, tr.content)
+                else:
+                    run.tool_result(tr.id, tr.name, tr.content)
+                actions_log.append(
+                    _build_action_row(
+                        tr.name,
+                        call_args_by_id.get(tr.id),
+                        tr.content,
+                        skipped=skipped,
+                        at_ms=self._clock_ms(),
+                    )
+                )
 
             def _drain_inbox() -> list[LlmMessage]:
                 arr = rnd.take()
@@ -685,20 +766,8 @@ class TraderWakeupRunner:
                     inbox=_drain_inbox,
                     on_model_start=lambda _n: run.call_start(),
                     on_token=lambda chunk: run.token(chunk),
-                    on_model_end=lambda _n, msg: (run.call_end(msg.content, msg.tool_calls), flow.replied(msg)),
-                    on_tool_result=lambda tr, skipped: (
-                        run.tool_skipped(tr.id, tr.name, tr.content)
-                        if skipped
-                        else run.tool_result(tr.id, tr.name, tr.content),
-                        actions_log.append(
-                            {
-                                "tool": tr.name,
-                                "status": "not_attempted" if skipped else infer_reply_status(tr.content),
-                                "result": tr.content[:500],
-                                "at": self._clock_ms(),
-                            }
-                        ),
-                    ),
+                    on_model_end=_on_model_end,
+                    on_tool_result=_on_tool_result,
                     not_executed_text=self._prompts.get(lang, "llm.callLimit.notExecuted"),
                     last_call_notice=self._prompts.get(lang, "llm.callLimit.lastCall"),
                 )

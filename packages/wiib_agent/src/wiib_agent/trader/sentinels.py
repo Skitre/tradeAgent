@@ -35,6 +35,7 @@ from wiib_agent.trader.models import (
     KIND_EVENT,
     KIND_PRESET,
     KIND_WATCH,
+    PLAN_STATUS_LIVE,
     STATUS_RUNNING,
     WATCH_AT_TIME,
     WATCH_CLOSE_ABOVE,
@@ -531,6 +532,10 @@ class PresetExecutor:
             decimal_str(qty),
             watch.note,
         )
+        if qty >= pos_qty:
+            live_plan = await self._repo.get_live_plan(trader.id, trader.round_no, str(pos.get("symbol", watch.symbol)), side)
+            if live_plan is not None:
+                await self._repo.close_plan(live_plan.id, self._clock_ms(), position_id=pos_id)
         return True, self._prompts.get(
             lang,
             "trader.preset.closed",
@@ -789,6 +794,7 @@ class TradeEventListener:
         stale = (self._clock_ms() - event.at) > self.STALE_MS
         fired: list[EventTrigger] = []
         for t in traders:
+            await self._sync_plan(t, event)
             if event.type == TradeEvent.TAKE_PROFIT:
                 await self._note_take_profit(t, event)
             elif stale:
@@ -803,6 +809,42 @@ class TradeEventListener:
                 fired.append(trigger)
                 await _fire_callback(self._on_trigger, t.id, trigger)
         return fired
+
+    async def _sync_plan(self, trader: AiTraderRecord, event: TradeEvent) -> None:
+        if trader.sim_user_id is None:
+            return
+        if event.type == TradeEvent.LIMIT_FILLED:
+            if event.position_id is not None and event.symbol and event.side:
+                plan = await self._repo.get_live_plan(trader.id, trader.round_no, event.symbol, event.side)
+                if plan is not None and plan.position_id is None:
+                    await self._repo.link_plan_position(plan.id, event.position_id)
+            return
+
+        if event.type not in (
+            TradeEvent.STOP_LOSS,
+            TradeEvent.TAKE_PROFIT,
+            TradeEvent.LIQUIDATION,
+            TradeEvent.CROSS_LIQUIDATION,
+        ):
+            return
+
+        plan = (
+            await self._repo.get_plan_by_position(trader.id, trader.round_no, event.position_id)
+            if event.position_id is not None
+            else None
+        )
+        if (plan is None or plan.status != PLAN_STATUS_LIVE) and event.symbol and event.side:
+            plan = await self._repo.get_live_plan(trader.id, trader.round_no, event.symbol, event.side)
+        if plan is None or plan.status != PLAN_STATUS_LIVE:
+            return
+
+        positions = await self._sim.get_all_positions(trader.sim_user_id)
+        still_open = any(
+            p.get("id") is not None and event.position_id is not None and int(p["id"]) == event.position_id
+            for p in positions
+        )
+        if not still_open:
+            await self._repo.close_plan(plan.id, event.at or self._clock_ms(), position_id=event.position_id)
 
     async def _note_take_profit(self, trader: AiTraderRecord, event: TradeEvent) -> None:
         if trader.sim_user_id is None:

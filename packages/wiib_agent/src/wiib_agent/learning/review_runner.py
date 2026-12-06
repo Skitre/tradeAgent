@@ -68,6 +68,7 @@ from wiib_agent.trader.models import (
     AiTraderRecord,
     WakeIntervals,
 )
+from wiib_agent.trader.service import reconcile_trader_plans
 from wiib_agent.trader.store import TraderRepository
 from wiib_common.enums import AgentLang
 
@@ -144,6 +145,8 @@ class ReviewMaterialAssembler:
     ) -> list[tuple[dict[str, Any], AiTraderPlanRecord, AiTraderDecisionRecord]]:
         if trader.sim_user_id is None:
             return []
+        closed_positions = await self._sim.get_closed_positions(trader.sim_user_id, limit=200)
+        await reconcile_trader_plans(self._repo, self._sim, trader, closed_positions=closed_positions)
         plans = await self._repo.list_plans(trader.id, trader.round_no, status=PLAN_STATUS_CLOSED)
         plan_by_pos: dict[int, AiTraderPlanRecord] = {}
         for p in plans:
@@ -160,7 +163,6 @@ class ReviewMaterialAssembler:
         if not ok_debrief:
             return []
 
-        closed_positions = await self._sim.get_closed_positions(trader.sim_user_id, limit=200)
         batch: list[tuple[int, dict[str, Any], AiTraderPlanRecord, AiTraderDecisionRecord]] = []
         for pos in closed_positions:
             pid = int(pos.get("id", 0))

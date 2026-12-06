@@ -896,7 +896,24 @@ class _TraderPlanStoreAdapter:
         covers_plan: bool,
         lang: AgentLang,
     ) -> None:
-        del covers_plan, lang
+        del lang
+        existing = await self._repo.get_live_plan(trader_id, round_no, symbol, side)
+        if covers_plan and existing is not None:
+            if existing.position_id is None and position_id is not None:
+                await self._repo.link_plan_position(existing.id, position_id)
+            change_parts = [f"@{entry_price.normalize()}"]
+            if stop_loss_price is not None:
+                change_parts.append(f"SL={stop_loss_price.normalize()}")
+            await self._repo.append_plan_revision(
+                existing.id,
+                now_ms(),
+                "ADD",
+                " ".join(change_parts),
+                signals_used or play_type,
+            )
+            return
+        if existing is not None:
+            await self._repo.close_plan(existing.id, opened_wake_time)
         plan = AiTraderPlanRecord(
             trader_id=trader_id,
             round_no=round_no,
@@ -913,6 +930,26 @@ class _TraderPlanStoreAdapter:
             order_group=order_group,
         )
         await self._repo.insert_plan(plan)
+
+    async def close_plan(
+        self,
+        *,
+        trader_id: int,
+        round_no: int,
+        symbol: str,
+        side: str,
+        position_id: int | None,
+        closed_wake_time: int,
+    ) -> None:
+        plan = (
+            await self._repo.get_plan_by_position(trader_id, round_no, position_id)
+            if position_id is not None
+            else None
+        )
+        if plan is None:
+            plan = await self._repo.get_live_plan(trader_id, round_no, symbol, side)
+        if plan is not None:
+            await self._repo.close_plan(plan.id, closed_wake_time, position_id=position_id)
 
     async def revise_plan(
         self,
