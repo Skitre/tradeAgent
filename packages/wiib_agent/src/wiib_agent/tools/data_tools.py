@@ -7,7 +7,8 @@ import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -52,8 +53,24 @@ def parse_sgt(text: str) -> int:
     return int(dt.timestamp() * 1000)
 
 
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        return float(obj) if obj.is_finite() else None
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    if hasattr(obj, "to_camel_dict"):
+        return obj.to_camel_dict()
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump(mode="json", by_alias=True)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _dumps(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=_json_default)
+
+
 def _unavailable(reason: str) -> str:
-    return json.dumps({"available": False, "reason": reason}, ensure_ascii=False, separators=(",", ":"))
+    return _dumps({"available": False, "reason": reason})
 
 
 # ==================== Injectable Service Protocols ====================
@@ -159,7 +176,7 @@ class DataTools:
         if not snap:
             return _unavailable(f"market data unavailable for {symbol}")
         out = {"available": True, "symbol": symbol, **snap}
-        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        return _dumps(out)
 
     async def option_iv(self, args: dict[str, Any]) -> str:
         symbol = normalize_symbol_lenient(args.get("symbol"))
@@ -169,7 +186,7 @@ class DataTools:
         if not iv:
             return _unavailable(f"market data unavailable for {symbol}")
         out = {"available": True, "symbol": symbol, **iv}
-        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        return _dumps(out)
 
     async def funding_history(self, args: dict[str, Any]) -> str:
         symbol = normalize_symbol_lenient(args.get("symbol"))
@@ -190,7 +207,7 @@ class DataTools:
             "lastFundingRate": premium.get("lastFundingRate"),
             "markPrice": premium.get("markPrice"),
         }
-        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        return _dumps(out)
 
     async def orderbook_depth(self, args: dict[str, Any]) -> str:
         symbol = normalize_symbol_lenient(args.get("symbol"))
@@ -201,7 +218,7 @@ class DataTools:
             return _unavailable("orderbook unavailable")
         bids = (book.get("bids") or [])[:DEPTH_LEVELS]
         asks = (book.get("asks") or [])[:DEPTH_LEVELS]
-        return json.dumps({"available": True, "bids": bids, "asks": asks}, ensure_ascii=False, separators=(",", ":"))
+        return _dumps({"available": True, "bids": bids, "asks": asks})
 
     # ---- Indicators / Klines (3) ----
 
@@ -227,7 +244,7 @@ class DataTools:
         compact = [
             [b.open_time, float(b.open), float(b.high), float(b.low), float(b.close), float(b.volume)] for b in bars
         ]
-        return json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+        return _dumps(compact)
 
     async def indicators(self, args: dict[str, Any]) -> str:
         interval = args.get("interval")
@@ -245,7 +262,7 @@ class DataTools:
         )
         if not bars:
             return _unavailable("kline data unavailable")
-        return json.dumps(self.klines_svc.calc_indicators(bars), ensure_ascii=False, separators=(",", ":"))
+        return _dumps(self.klines_svc.calc_indicators(bars))
 
     async def kline_structure(self, args: dict[str, Any]) -> str:
         interval = args.get("interval")
@@ -273,7 +290,7 @@ class DataTools:
             out.pop("focus_bars", None)
         if not include_swing_segments:
             out.pop("segments_swing", None)
-        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        return _dumps(out)
 
     # ---- Derivatives (1) ----
 
@@ -330,16 +347,14 @@ class DataTools:
         }
         if unavailable:
             out["unavailable"] = unavailable
-        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        return _dumps(out)
 
     # ---- News (2: news_search + news_archive) ----
 
     @staticmethod
     def _news_rows(flashes: Sequence[LocalizedNewsFlash]) -> str:
-        return json.dumps(
-            [{"title": f.title, "content": f.content, "source": f.url, "time": f.time_str} for f in flashes],
-            ensure_ascii=False,
-            separators=(",", ":"),
+        return _dumps(
+            [{"title": f.title, "content": f.content, "source": f.url, "time": f.time_str} for f in flashes]
         )
 
     async def news_search(self, args: dict[str, Any]) -> str:
@@ -421,7 +436,7 @@ class DataTools:
             rows = await self.econ_repo.select_recent_by_title(ECON_COUNTRY, keyword, ECON_SERIES_LIMIT)
             out["indicator"] = keyword
             out["releases"] = _fmt_rows(rows)
-        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        return _dumps(out)
 
     # ---- Whales, Fund Flows, Cross Asset (3) ----
 
@@ -434,7 +449,7 @@ class DataTools:
         if not detail:
             return _unavailable(f"no whale snapshot for {coin} (tracked: BTC / ETH / SOL / XRP / DOGE)")
         out = {"available": True, **detail}
-        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        return _dumps(out)
 
     async def fund_flows(self, _args: dict[str, Any]) -> str:
         if self.fund_flows_svc is None:
@@ -455,7 +470,7 @@ class DataTools:
             out["stablecoins"] = stables
         if unavailable:
             out["unavailable"] = unavailable
-        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        return _dumps(out)
 
     async def cross_asset_snapshot(self, _args: dict[str, Any]) -> str:
         if self.cross_assets is None:
@@ -469,7 +484,7 @@ class DataTools:
             "now": format_sgt(self._now_ms()),
             "quotes": quotes,
         }
-        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        return _dumps(out)
 
     # ---- Web Search (1) ----
 
@@ -479,11 +494,7 @@ class DataTools:
             return _unavailable("no web results")
         res = await self.web_search_exec.search(query)
         if res.searched:
-            return json.dumps(
-                {"answer": res.answer, "sources": [s.to_dict() for s in res.sources]},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+            return _dumps({"answer": res.answer, "sources": [s.to_dict() for s in res.sources]})
         return _unavailable("no web results")
 
     # ==================== ToolDef Builders ====================

@@ -143,6 +143,7 @@ from wiib_agent.tools import (
     WakeCtx,
     WorkbenchTools,
 )
+from wiib_agent.tools.trade_tools import TradeGuard
 from wiib_agent.tools.trade_tools import TraderSpec as CoreTraderSpec
 from wiib_agent.trader import (
     AiTraderPlanRecord,
@@ -868,15 +869,11 @@ class _TraderPlanStoreAdapter:
         self._repo = repo
 
     async def get_live_order_group(self, trader_id: int, round_no: int, symbol: str, side: str) -> str | None:
-        plans = await self._repo.list_live_plans(trader_id, round_no)
-        for p in plans:
-            if p.symbol == symbol and p.side == side:
-                return p.order_group
-        return None
+        plan = await self._repo.get_live_plan(trader_id, round_no, symbol, side)
+        return plan.order_group if plan is not None else None
 
     async def has_live_plan(self, trader_id: int, round_no: int, symbol: str, side: str) -> bool:
-        plans = await self._repo.list_live_plans(trader_id, round_no)
-        return any(p.symbol == symbol and p.side == side for p in plans)
+        return (await self._repo.get_live_plan(trader_id, round_no, symbol, side)) is not None
 
     async def save_plan(
         self,
@@ -926,13 +923,9 @@ class _TraderPlanStoreAdapter:
         change: str,
         reason: str,
     ) -> None:
-        plans = await self._repo.list_live_plans(trader_id, round_no)
-        for p in plans:
-            if p.symbol == symbol and p.side == side:
-                revs = json.loads(p.revisions_json) if p.revisions_json else []
-                revs.append({"at": now_ms(), "type": revision_type, "change": change, "reason": reason})
-                await self._repo.update_plan_fields(p.id, {"revisions_json": dumps_json(revs)})
-                return
+        plan = await self._repo.get_live_plan(trader_id, round_no, symbol, side)
+        if plan is not None:
+            await self._repo.append_plan_revision(plan.id, now_ms(), revision_type, change, reason)
 
     async def cancel_entries(
         self,
@@ -1000,14 +993,18 @@ class _TraderWatchStoreAdapter:
                 kind=sp.kind,
                 level=sp.level,
                 period=sp.period,
-                at_time=sp.at_time,
+                at_time=(
+                    TradeGuard.parse_watch_time(sp.at)
+                    if getattr(sp, "at", None)
+                    else getattr(sp, "at_time", None)
+                ),
                 note=sp.note,
                 action_json=action_jsons[i] if i < len(action_jsons) else None,
-                set_wake_time=wake_time,
+                created_wake_time=wake_time,
             )
             for i, sp in enumerate(specs)
         ]
-        await self._repo.replace_watches(trader_id, round_no, for_symbol, new_rows)
+        await self._repo.replace_watches(trader_id, round_no, symbol, for_symbol, new_rows)
 
 
 class _DebriefDataAdapter:

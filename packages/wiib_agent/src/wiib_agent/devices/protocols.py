@@ -702,6 +702,10 @@ def is_unauthorized_error(exc: BaseException) -> bool:
     ):
         return True
     msg = str(exc).lower()
+    # A multi-channel relay reporting an internal upstream channel auth failure over HTTP 200 SSE
+    # does not mean the user's own BYOK API key is invalid.
+    if "upstream authentication failed" in msg or "upstream auth" in msg:
+        return False
     return any(
         needle in msg
         for needle in (

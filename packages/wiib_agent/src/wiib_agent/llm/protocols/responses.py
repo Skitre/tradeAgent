@@ -23,6 +23,7 @@ from wiib_agent.llm.protocols.base import (
 )
 from wiib_agent.llm.types import (
     RESPONSES_ITEMS_KEY,
+    LlmError,
     Message,
     NonTransientLlmError,
     Role,
@@ -30,6 +31,7 @@ from wiib_agent.llm.types import (
     SearchSource,
     StreamChunk,
     ToolCall,
+    TransientLlmError,
     UsageSnapshot,
 )
 
@@ -270,6 +272,26 @@ class ResponsesProtocol(ProtocolAdapter):
             last_prompt_tokens=p_int,
         )
 
+    _TRANSIENT_FAILURE_NEEDLES = (
+        "upstream",
+        "server_error",
+        "overloaded",
+        "rate_limit",
+        "temporarily",
+        "timeout",
+        "502",
+        "503",
+        "504",
+    )
+
+    @classmethod
+    def _stream_failure_error(cls, detail: str) -> LlmError:
+        msg = f"Responses stream failed: {detail}"
+        lower = detail.lower()
+        if any(needle in lower for needle in cls._TRANSIENT_FAILURE_NEEDLES):
+            return TransientLlmError(msg)
+        return NonTransientLlmError(msg)
+
     @staticmethod
     def _extract_error(response: dict[str, Any] | None) -> str:
         if not isinstance(response, dict):
@@ -328,7 +350,7 @@ class ResponsesProtocol(ProtocolAdapter):
             resp = event.get("response") if isinstance(event.get("response"), dict) else None
             status = resp.get("status") if resp else None
             if status in ("failed", "incomplete"):
-                raise NonTransientLlmError(f"Responses stream failed: {self._extract_error(resp)}")
+                raise self._stream_failure_error(self._extract_error(resp))
 
             frames: list[StreamChunk] = []
             output = resp.get("output") if resp and isinstance(resp.get("output"), list) else None
@@ -359,7 +381,7 @@ class ResponsesProtocol(ProtocolAdapter):
         if event_type in ("response.failed", "response.incomplete"):
             resp = event.get("response") if isinstance(event.get("response"), dict) else None
             detail = self._extract_error(resp) if resp else event_type
-            raise NonTransientLlmError(f"Responses stream failed: {detail}")
+            raise self._stream_failure_error(detail)
 
         if event_type == "error":
             raise NonTransientLlmError(f"Responses stream error: {event.get('message')}")
